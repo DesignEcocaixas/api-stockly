@@ -1,5 +1,6 @@
 const express = require('express');
 const { stocklyPool } = require('../config/db');
+const { agendarTreinoLeila } = require('../services/leilaTrainer');
 
 const router = express.Router();
 
@@ -52,7 +53,7 @@ router.patch('/:id', async (req, res) => {
   const conn = await stocklyPool.getConnection();
   try {
     const { id } = req.params;
-    const { saldo_atual, estoque_minimo, qtd_sugerida_compra, observacao, motivo } = req.body;
+    const { saldo_atual, qtd_chapas, estoque_minimo, qtd_sugerida_compra, observacao, motivo } = req.body;
 
     await conn.beginTransaction();
 
@@ -84,6 +85,15 @@ router.patch('/:id', async (req, res) => {
       });
     }
 
+    const novaQtdChapas = qtd_chapas !== undefined
+      ? (qtd_chapas === '' || qtd_chapas === null ? null : Number(qtd_chapas))
+      : atual.qtd_chapas;
+
+    if (novaQtdChapas !== null && (!Number.isInteger(novaQtdChapas) || novaQtdChapas < 0)) {
+      await conn.rollback();
+      return res.status(400).json({ error: 'Informe uma quantidade de chapas inteira e maior ou igual a zero.' });
+    }
+
     const novaSugestao = qtd_sugerida_compra !== undefined
       ? (qtd_sugerida_compra === '' || qtd_sugerida_compra === null ? null : Number(qtd_sugerida_compra))
       : atual.qtd_sugerida_compra;
@@ -91,9 +101,9 @@ router.patch('/:id', async (req, res) => {
 
     await conn.query(
       `UPDATE estoque_saldos
-       SET saldo_atual = ?, estoque_minimo = ?, qtd_sugerida_compra = ?, observacao = ?, atualizado_por = ?
+       SET saldo_atual = ?, qtd_chapas = ?, estoque_minimo = ?, qtd_sugerida_compra = ?, observacao = ?, atualizado_por = ?
        WHERE id = ?`,
-      [novoSaldo, novoMinimo, novaSugestao, novaObs, req.user.id, id]
+      [novoSaldo, novaQtdChapas, novoMinimo, novaSugestao, novaObs, req.user.id, id]
     );
 
     const delta = Number((novoSaldo - Number(atual.saldo_atual)).toFixed(2));
@@ -116,6 +126,7 @@ router.patch('/:id', async (req, res) => {
     }
 
     await conn.commit();
+    agendarTreinoLeila('ajuste_estoque', 3000);
     const [[atualizado]] = await stocklyPool.query(
       'SELECT * FROM vw_estoque_alertas WHERE estoque_id = ?',
       [id]

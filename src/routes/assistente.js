@@ -1,9 +1,8 @@
 const express = require('express');
-const path = require('path');
-const { spawn } = require('child_process');
 const ExcelJS = require('exceljs');
 const PDFDocument = require('pdfkit');
 const { stocklyPool, ecoflowPool } = require('../config/db');
+const { agendarTreinoLeila, executarTreinoAgora, getStatusTreino } = require('../services/leilaTrainer');
 
 const router = express.Router();
 
@@ -14,6 +13,22 @@ const normalizar = (txt = '') =>
     .toLowerCase()
     .trim();
 
+const normBusca = (txt = '') =>
+  normalizar(txt)
+    .replace(/×/g, 'x')
+    .replace(/(\d),(\d)/g, '$1.$2')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+const normChapa = (txt = '') =>
+  normBusca(txt).replace(/\s*x\s*/g, 'x').replace(/\s+/g, ' ').trim();
+
+const splitModelosLista = (str = '') =>
+  String(str || '')
+    .split(/,\s+(?=\S)|,(?!\d)|[;\n]+/)
+    .map(m => m.trim())
+    .filter(Boolean);
+
 const limparMarkdown = (txt = '') =>
   String(txt).replace(/\*\*(.+?)\*\*/g, '$1').replace(/\*(.+?)\*/g, '$1');
 
@@ -23,12 +38,31 @@ const limparParaPdf = (txt = '') =>
     .replace(/•/g, '-')
     .replace(/[^\x09\x0A\x0D\x20-\x7E\xA0-\xFF]/g, '');
 
-const fmtDataBR = (iso) => {
-  if (!iso) return '';
-  const str = String(iso).slice(0, 10);
-  const partes = str.split('-');
-  if (partes.length !== 3) return str;
-  return `${partes[2]}/${partes[1]}/${partes[0]}`;
+const fmtDataBR = (valor) => {
+  if (!valor) return '';
+
+  if (valor instanceof Date && !Number.isNaN(valor.getTime())) {
+    const d = String(valor.getDate()).padStart(2, '0');
+    const m = String(valor.getMonth() + 1).padStart(2, '0');
+    const y = valor.getFullYear();
+    return `${d}/${m}/${y}`;
+  }
+
+  const str = String(valor).trim();
+  const matchIso = str.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (matchIso) {
+    return `${matchIso[3]}/${matchIso[2]}/${matchIso[1]}`;
+  }
+
+  const parsed = new Date(str);
+  if (!Number.isNaN(parsed.getTime())) {
+    const d = String(parsed.getDate()).padStart(2, '0');
+    const m = String(parsed.getMonth() + 1).padStart(2, '0');
+    const y = parsed.getFullYear();
+    return `${d}/${m}/${y}`;
+  }
+
+  return str;
 };
 
 const fmtQtd = (valor, unidade = '') => {
@@ -45,6 +79,32 @@ const parseJsonSafe = (val, fallback = null) => {
   try { return JSON.parse(val); } catch { return fallback; }
 };
 
+const pick = (opcoes = []) =>
+  opcoes[Math.floor(Math.random() * opcoes.length)] || '';
+
+const primeiroNome = (user) => {
+  const nome = String(user?.nome || '').trim().split(/\s+/)[0];
+  if (!nome) return '';
+  return nome.charAt(0).toUpperCase() + nome.slice(1).toLowerCase();
+};
+
+const saudacaoTurno = () => {
+  try {
+    const hora = Number(
+      new Intl.DateTimeFormat('pt-BR', {
+        hour: 'numeric',
+        hour12: false,
+        timeZone: 'America/Bahia'
+      }).format(new Date())
+    );
+    if (hora >= 5 && hora < 12) return 'Bom dia';
+    if (hora >= 12 && hora < 18) return 'Boa tarde';
+    return 'Boa noite';
+  } catch {
+    return 'Olá';
+  }
+};
+
 const ALIASES_BASE = {
   klaibin: 'klabin',
   fortilane: 'fortilene',
@@ -54,7 +114,7 @@ const ALIASES_BASE = {
 };
 
 function extrairMedida(texto) {
-  const m = texto.match(/\b(\d{2,4})\s*(?:x|por|\*)\s*(\d{2,4})\b/i);
+  const m = String(texto || '').replace(/×/g, 'x').match(/\b(\d{2,4})\s*(?:x|por|\*)\s*(\d{2,4})\b/i);
   if (!m) return null;
   return {
     direta: `${m[1]} x ${m[2]}`,
@@ -62,8 +122,24 @@ function extrairMedida(texto) {
   };
 }
 
-const normChapa = (txt = '') =>
-  normalizar(txt).replace(/\s*x\s*/g, 'x').replace(/\s+/g, ' ').trim();
+function bateTermoExato(textoNorm, termoNorm) {
+  if (!textoNorm || !termoNorm) return false;
+  if (textoNorm === termoNorm) return true;
+  const esc = termoNorm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(^|[^a-z0-9])${esc}([^a-z0-9]|$)`).test(textoNorm);
+}
+
+function bateValorChapa(valorCampo, chaves) {
+  const campoNorm = normChapa(valorCampo);
+  if (!campoNorm) return false;
+
+  for (const chave of chaves) {
+    const c = normChapa(chave);
+    if (!c) continue;
+    if (bateTermoExato(campoNorm, c)) return true;
+  }
+  return false;
+}
 
 function extrairCodigoChapa(textoNorm, medidaMatch) {
   if (medidaMatch?.direta) return medidaMatch.direta;
@@ -71,7 +147,8 @@ function extrairCodigoChapa(textoNorm, medidaMatch) {
   const stop = new Set([
     'pardo', 'parda', 'branco', 'branca', 'de', 'do', 'da', 'com', 'para',
     'que', 'qual', 'quais', 'em', 'no', 'na', 'essa', 'esta', 'uma', 'um',
-    'caixa', 'caixas', 'modelo', 'modelos', 'se', 'faz', 'fazem'
+    'caixa', 'caixas', 'modelo', 'modelos', 'se', 'faz', 'fazem', 'medida',
+    'medidas', 'tamanho', 'tamanhos', 'estoque', 'saldo'
   ]);
 
   const mChapa = textoNorm.match(/\b(?:chapa|tamanho)\s+(?:de\s+|do\s+|da\s+)?([a-z0-9][a-z0-9._/-]{0,24})\b/);
@@ -85,85 +162,596 @@ function extrairCodigoChapa(textoNorm, medidaMatch) {
   return null;
 }
 
-function bateValorChapa(valorCampo, chaves) {
-  const campoNorm = normChapa(valorCampo);
-  if (!campoNorm) return false;
+function parseInfoModelo(modeloRaw = '', observacao = '') {
+  const raw = String(modeloRaw || '').trim();
+  const obs = String(observacao || '').trim();
+  const eh2x =
+    /^2x\s+/i.test(raw) ||
+    /\(\s*2\s*chapas?\s*\)/i.test(raw) ||
+    /\b2\s*chapas?\b|\(\s*2x\s*\)/i.test(obs);
 
-  for (const chave of chaves) {
-    const c = normChapa(chave);
-    if (!c) continue;
-    if (campoNorm === c) return true;
-    const esc = c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    // Limite de palavra impede que "c1" dê falso positivo em "c10" ou "c12"
-    if (new RegExp(`(^|[^a-z0-9])${esc}([^a-z0-9]|$)`).test(campoNorm)) return true;
-  }
-  return false;
+  const modeloBase = raw
+    .replace(/^2x\s+/i, '')
+    .replace(/\s*\(\s*2\s*chapas?\s*\)\s*/gi, '')
+    .trim();
+
+  const medidaObsMatch = obs.match(/Medidas?:\s*([^|]+)/i);
+  const medidasObs = medidaObsMatch
+    ? medidaObsMatch[1]
+      .replace(/\s*mm\b/gi, '')
+      .split(/\s*\/\s*/)
+      .map(m => m.trim())
+      .filter(Boolean)
+    : [];
+
+  return {
+    modeloBase,
+    qtdPorCaixa: eh2x ? 2 : 1,
+    rotuloQtd: eh2x ? '2 chapas (2x)' : '1 chapa',
+    medidasObs
+  };
 }
 
-async function buscarCaixasPorChapa(chavesBusca) {
-  const resultados = [];
-  const vistos = new Set();
+function formatarListaMedidas(medidas = []) {
+  const limpas = Array.from(new Set(medidas.map(m => String(m || '').trim()).filter(Boolean)));
+  const confirmadas = limpas.filter(m => normalizar(m) !== 'a confirmar');
+  if (confirmadas.length) return confirmadas.join(' / ');
+  return limpas.length ? 'A confirmar' : '-';
+}
 
-  const adicionar = (chapa, referencia, detalhe, origem) => {
-    const refLimpa = String(referencia || '').trim();
-    if (!refLimpa) return;
-    const chave = normalizar(refLimpa);
-    if (vistos.has(chave)) return;
-    vistos.add(chave);
-    resultados.push({
-      chapa: String(chapa || '').trim(),
-      referencia: refLimpa,
-      detalhe: String(detalhe || '-').trim() || '-',
-      origem
-    });
-  };
+const STOPWORDS_APRENDIZADO = new Set([
+  'o', 'a', 'os', 'as', 'de', 'do', 'da', 'dos', 'das', 'em', 'no', 'na', 'nos', 'nas',
+  'um', 'uma', 'uns', 'umas', 'e', 'ou', 'que', 'qual', 'quais', 'quanto', 'quantas',
+  'quantos', 'para', 'pra', 'por', 'com', 'sem', 'se', 'me', 'diz', 'diga', 'fala',
+  'leila', 'favor', 'hoje', 'agora', 'ai', 'ta', 'eh', 'ser', 'sao', 'foi', 'esta', 'estao'
+]);
 
-  // 1. Consulta na tabela `insumos` (modelo -> chapa, chapa_modelos -> modelos feitos)
+const normPerguntaKey = (txt = '') =>
+  normBusca(txt)
+    .replace(/[?!.,;:()[\]{}"'`´~^]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+const extrairTokensSignificativos = (txt = '') => {
+  const tokens = normPerguntaKey(txt)
+    .split(' ')
+    .filter(t => t.length >= 2 && !STOPWORDS_APRENDIZADO.has(t));
+  return Array.from(new Set(tokens));
+};
+
+const extrairCodigosNumericos = (txt = '') =>
+  Array.from(new Set(normPerguntaKey(txt).split(' ').filter(t => /\d/.test(t))));
+
+async function buscarAprendizadoDireto(perguntaOriginal, qExpandida) {
   try {
-    const [rowsInsumos] = await stocklyPool.query(`
-      SELECT modelo, medida, material, chapa_modelos
-      FROM insumos
+    const [regras] = await stocklyPool.query(`
+      SELECT id, pergunta_original, pergunta_normalizada, palavras_chave,
+             resposta_corrigida, aprovacoes, usos
+      FROM assistente_aprendizado
       WHERE ativo = 1
-        AND chapa_modelos IS NOT NULL
-        AND TRIM(chapa_modelos) <> ''
-      ORDER BY modelo ASC, medida ASC
+        AND status = 'CORRIGIDA'
+        AND tipo_correcao = 'RESPOSTA_DIRETA'
+        AND resposta_corrigida IS NOT NULL
+        AND TRIM(resposta_corrigida) <> ''
+      ORDER BY atualizado_em DESC
+      LIMIT 300
     `);
 
-    for (const r of rowsInsumos) {
-      if (bateValorChapa(r.modelo, chavesBusca) || bateValorChapa(r.medida, chavesBusca)) {
-        const detalhe = [r.medida, r.material !== 'NA' ? r.material : null].filter(Boolean).join(' • ') || '-';
-        const modelos = String(r.chapa_modelos)
-          .split(/[,;\n]+/)
-          .map(m => m.trim())
-          .filter(Boolean);
+    if (!regras.length) return null;
 
-        for (const mod of modelos) {
-          adicionar(r.modelo, mod, detalhe, 'Catálogo');
+    const pOrigNorm = normPerguntaKey(perguntaOriginal);
+    const pExpNorm = normPerguntaKey(qExpandida);
+    const tokensPergunta = extrairTokensSignificativos(pExpNorm);
+    const codigosPergunta = extrairCodigosNumericos(pExpNorm).sort().join('|');
+
+    // 1. Match exato pela pergunta normalizada
+    for (const r of regras) {
+      if (r.pergunta_normalizada === pOrigNorm || r.pergunta_normalizada === pExpNorm) {
+        return r;
+      }
+    }
+
+    // 2. Match explícito pelas palavras-chave / variações ensinadas
+    for (const r of regras) {
+      if (!r.palavras_chave) continue;
+      const frases = splitModelosLista(r.palavras_chave).map(normPerguntaKey).filter(Boolean);
+      for (const frase of frases) {
+        if (frase.length >= 3 && (bateTermoExato(pOrigNorm, frase) || bateTermoExato(pExpNorm, frase))) {
+          return r;
         }
       }
     }
-  } catch (insErr) {
-    console.warn('Assistente: aviso ao consultar insumos (modelo/chapa_modelos):', insErr.message);
-  }
 
-  // 2. Consulta na base aprendida no Stockly (`assistente_chapa_caixas`)
+    // 3. Similaridade alta por tokens significativos (exige mesmos códigos numéricos, ex.: C1 != C2)
+    let melhor = null;
+    let melhorScore = 0;
+
+    for (const r of regras) {
+      const codigosRegra = extrairCodigosNumericos(r.pergunta_normalizada).sort().join('|');
+      if (codigosRegra !== codigosPergunta) continue;
+
+      const tokensRegra = extrairTokensSignificativos(r.pergunta_normalizada);
+      if (tokensRegra.length < 2 || !tokensPergunta.length) continue;
+
+      const setP = new Set(tokensPergunta);
+      const comuns = tokensRegra.filter(t => setP.has(t)).length;
+      const score = comuns / Math.max(tokensRegra.length, tokensPergunta.length);
+
+      if (score >= 0.8 && score > melhorScore) {
+        melhorScore = score;
+        melhor = r;
+      }
+    }
+
+    return melhor;
+  } catch (err) {
+    console.warn('Assistente: aviso ao consultar assistente_aprendizado:', err.message);
+    return null;
+  }
+}
+
+async function buscarContextoRecente(usuarioId, minutos = 15) {
+  if (!usuarioId) return null;
+  try {
+    const [rows] = await stocklyPool.query(`
+      SELECT id, pergunta, intencao, entidades_json, criado_em
+      FROM assistente_chat_logs
+      WHERE usuario_id = ?
+        AND criado_em >= DATE_SUB(NOW(), INTERVAL ? MINUTE)
+        AND intencao NOT IN ('SAUDACAO', 'AGRADECIMENTO', 'AJUDA')
+      ORDER BY id DESC
+      LIMIT 5
+    `, [usuarioId, minutos]);
+
+    for (const r of rows) {
+      const ent = parseJsonSafe(r.entidades_json, null);
+      if (
+        ent &&
+        (ent.chapa || ent.caixa || ent.modelo || ent.medida || ent.fornecedor || ent.categoria || ent.chapas_encontradas?.length)
+      ) {
+        return {
+          logId: r.id,
+          pergunta: r.pergunta,
+          intencao: r.intencao,
+          entidades: ent
+        };
+      }
+    }
+    return rows.length
+      ? { logId: rows[0].id, pergunta: rows[0].pergunta, intencao: rows[0].intencao, entidades: parseJsonSafe(rows[0].entidades_json, {}) || {} }
+      : null;
+  } catch (err) {
+    console.warn('Assistente: aviso ao ler contexto recente:', err.message);
+    return null;
+  }
+}
+
+async function carregarBaseChapaCaixas() {
+  const vinculosMap = new Map();
+  const chapasMap = new Map();
+  let estoqueChapas = [];
+
+  const registrarChapaCatalogo = (chapaCodigo, medida, material = null, origem = 'Aprendido') => {
+    const codigo = String(chapaCodigo || '').trim();
+    const cn = normChapa(codigo);
+    if (!cn) return;
+
+    if (!chapasMap.has(cn)) {
+      chapasMap.set(cn, {
+        chapa: codigo,
+        chapaNorm: cn,
+        medidas: new Set(),
+        materiais: new Set(),
+        origens: new Set()
+      });
+    }
+    const entry = chapasMap.get(cn);
+    if (medida && String(medida).trim()) entry.medidas.add(String(medida).trim());
+    if (material && material !== 'NA') entry.materiais.add(material);
+    entry.origens.add(origem);
+  };
+
+  const registrarVinculo = ({ chapa, modeloRaw, observacao, medida, origem }) => {
+    const chapaLimpa = String(chapa || '').trim();
+    const cn = normChapa(chapaLimpa);
+    const info = parseInfoModelo(modeloRaw, observacao);
+    if (!cn || !info.modeloBase) return;
+
+    const modNorm = normBusca(info.modeloBase);
+    const chave = `${cn}||${modNorm}`;
+    const medidasItem = [];
+    if (medida && String(medida).trim()) medidasItem.push(String(medida).trim());
+    info.medidasObs.forEach(m => medidasItem.push(m));
+
+    if (!vinculosMap.has(chave)) {
+      vinculosMap.set(chave, {
+        chapa: chapaLimpa,
+        chapaNorm: cn,
+        modeloBase: info.modeloBase,
+        modeloNorm: modNorm,
+        qtdPorCaixa: info.qtdPorCaixa,
+        rotuloQtd: info.rotuloQtd,
+        medidas: new Set(medidasItem),
+        observacao: String(observacao || '').trim(),
+        origem
+      });
+    } else {
+      const atual = vinculosMap.get(chave);
+      if (info.qtdPorCaixa > atual.qtdPorCaixa) {
+        atual.qtdPorCaixa = info.qtdPorCaixa;
+        atual.rotuloQtd = info.rotuloQtd;
+      }
+      medidasItem.forEach(m => atual.medidas.add(m));
+      if (!atual.observacao && observacao) atual.observacao = String(observacao).trim();
+    }
+
+    if (medidasItem.length) {
+      medidasItem.forEach(m => registrarChapaCatalogo(chapaLimpa, m, null, origem));
+    } else {
+      registrarChapaCatalogo(chapaLimpa, null, null, origem);
+    }
+  };
+
+  // 1. Vínculos aprendidos em assistente_chapa_caixas
   try {
     const [rowsAprendidas] = await stocklyPool.query(`
       SELECT chapa_codigo, chapa_normalizada, modelo_caixa, observacao
       FROM assistente_chapa_caixas
-      ORDER BY modelo_caixa ASC
+      ORDER BY chapa_codigo ASC, modelo_caixa ASC
     `);
-
     for (const r of rowsAprendidas) {
-      if (bateValorChapa(r.chapa_codigo, chavesBusca) || bateValorChapa(r.chapa_normalizada, chavesBusca)) {
-        adicionar(r.chapa_codigo, r.modelo_caixa, r.observacao || '-', 'Aprendido');
-      }
+      registrarVinculo({
+        chapa: r.chapa_codigo,
+        modeloRaw: r.modelo_caixa,
+        observacao: r.observacao,
+        medida: null,
+        origem: 'Aprendido'
+      });
     }
-  } catch (stErr) {
-    console.warn('Assistente: aviso ao consultar assistente_chapa_caixas:', stErr.message);
+  } catch (err) {
+    console.warn('Assistente: aviso ao consultar assistente_chapa_caixas:', err.message);
   }
 
-  return resultados;
+  // 2. Catálogo de insumos (categoria chapas)
+  try {
+    const [rowsInsumos] = await stocklyPool.query(`
+      SELECT i.modelo, i.medida, i.material, i.chapa_modelos
+      FROM insumos i
+      JOIN categorias_insumo c ON c.id = i.categoria_id
+      WHERE i.ativo = 1 AND c.slug = 'chapas'
+      ORDER BY i.modelo ASC, i.medida ASC
+    `);
+    for (const r of rowsInsumos) {
+      registrarChapaCatalogo(r.modelo, r.medida, r.material, 'Catálogo');
+      if (r.chapa_modelos && String(r.chapa_modelos).trim()) {
+        for (const mod of splitModelosLista(r.chapa_modelos)) {
+          registrarVinculo({
+            chapa: r.modelo,
+            modeloRaw: mod,
+            observacao: r.medida ? `Medida: ${r.medida}` : '',
+            medida: r.medida,
+            origem: 'Catálogo'
+          });
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('Assistente: aviso ao consultar insumos chapas:', err.message);
+  }
+
+  // 3. Saldo atual de chapas na view vw_estoque_alertas (inclui qtd_chapas)
+  try {
+    const [rowsEst] = await stocklyPool.query(`
+      SELECT estoque_id, insumo_id, categoria_id, fornecedor_id, fornecedor,
+             modelo, medida, material, saldo_atual, qtd_chapas,
+             estoque_minimo, unidade_estoque, estado_alerta
+      FROM vw_estoque_alertas
+      WHERE categoria_slug = 'chapas'
+      ORDER BY modelo ASC, medida ASC
+    `);
+    estoqueChapas = rowsEst || [];
+    for (const r of estoqueChapas) {
+      registrarChapaCatalogo(r.modelo, r.medida, r.material, 'Estoque');
+    }
+  } catch (err) {
+    console.warn('Assistente: aviso ao consultar vw_estoque_alertas (chapas):', err.message);
+  }
+
+  // 4. Sobrescreve/complementa medidas corrigidas via modal de ensino da Leila
+  try {
+    const [rowsMed] = await stocklyPool.query(`
+      SELECT dados_json
+      FROM assistente_aprendizado
+      WHERE ativo = 1 AND status = 'CORRIGIDA' AND tipo_correcao = 'MEDIDA_CHAPA'
+      ORDER BY atualizado_em ASC
+    `);
+    for (const rm of rowsMed) {
+      const dados = parseJsonSafe(rm.dados_json, null);
+      if (!dados?.chapa || !dados?.medida) continue;
+      const cn = normChapa(dados.chapa);
+      if (chapasMap.has(cn)) {
+        chapasMap.get(cn).medidas = new Set([String(dados.medida).trim()]);
+        chapasMap.get(cn).origens.add('Corrigido');
+      } else {
+        registrarChapaCatalogo(dados.chapa, dados.medida, null, 'Corrigido');
+      }
+      for (const v of vinculosMap.values()) {
+        if (v.chapaNorm === cn) {
+          v.medidas = new Set([String(dados.medida).trim()]);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('Assistente: aviso ao carregar medidas corrigidas:', err.message);
+  }
+
+  const vinculos = Array.from(vinculosMap.values()).map(v => ({
+    ...v,
+    medidasLista: Array.from(v.medidas),
+    medidaTexto: formatarListaMedidas(Array.from(v.medidas))
+  }));
+
+  const chapasCatalogo = Array.from(chapasMap.values()).map(c => ({
+    chapa: c.chapa,
+    chapaNorm: c.chapaNorm,
+    medidasLista: Array.from(c.medidas),
+    medidaTexto: formatarListaMedidas(Array.from(c.medidas)),
+    materiais: Array.from(c.materiais),
+    origens: Array.from(c.origens)
+  }));
+
+  return { vinculos, chapasCatalogo, estoqueChapas };
+}
+
+function resumirEstoqueDaChapa(chapaNome, medidasLista, estoqueChapas = []) {
+  if (!estoqueChapas.length) return null;
+
+  let linhas = estoqueChapas.filter(r => bateValorChapa(r.modelo, [chapaNome]));
+
+  if (!linhas.length && medidasLista?.length) {
+    const medidasChaves = [];
+    for (const m of medidasLista) {
+      if (!m || normalizar(m) === 'a confirmar') continue;
+      const ext = extrairMedida(m);
+      if (ext) {
+        medidasChaves.push(ext.direta, ext.invertida);
+      } else {
+        medidasChaves.push(m);
+      }
+    }
+    if (medidasChaves.length) {
+      linhas = estoqueChapas.filter(r => bateValorChapa(r.medida, medidasChaves));
+    }
+  }
+
+  if (!linhas.length) return null;
+
+  const totalPallets = linhas.reduce((acc, r) => acc + Number(r.saldo_atual || 0), 0);
+  const linhasComQtdChapas = linhas.filter(r => r.qtd_chapas !== null && r.qtd_chapas !== undefined);
+  const totalQtdChapas = linhasComQtdChapas.length
+    ? linhasComQtdChapas.reduce((acc, r) => acc + Number(r.qtd_chapas || 0), 0)
+    : null;
+
+  return {
+    totalPallets,
+    totalQtdChapas,
+    linhas
+  };
+}
+
+function identificarChapasNaPergunta(textoNorm, baseChapas, medidaMatch) {
+  const qChapa = normChapa(textoNorm);
+  const matchesExatos = [];
+
+  for (const c of baseChapas.chapasCatalogo) {
+    if (bateTermoExato(qChapa, c.chapaNorm)) {
+      matchesExatos.push({ len: c.chapaNorm.length, item: c });
+    }
+  }
+
+  if (matchesExatos.length) {
+    const maxLen = Math.max(...matchesExatos.map(m => m.len));
+    return matchesExatos.filter(m => m.len === maxLen).map(m => m.item);
+  }
+
+  if (medidaMatch) {
+    const chavesMed = [medidaMatch.direta, medidaMatch.invertida];
+    const porMedida = baseChapas.chapasCatalogo.filter(c =>
+      c.medidasLista.some(m => bateValorChapa(m, chavesMed))
+    );
+    if (porMedida.length) return porMedida;
+  }
+
+  // Fallback parcial (ex.: usuário perguntou apenas "medida da N35" ou "medida da N40")
+  const mAlvo = textoNorm.match(
+    /(?:medidas?|dimens(?:ao|oes)|mede|chapa|tamanho)\s+(?:d[aeo]s?\s+)?(?:chapa\s+)?([a-z0-9][a-z0-9\s._/()-]{1,30})/
+  );
+  if (mAlvo) {
+    const termoLimpo = normChapa(
+      mAlvo[1].replace(/\b(em\s+mm|milimetros?|qual|quais|e|sao|hoje|no\s+sistema|no\s+stockly)\b/g, ' ')
+    );
+    if (termoLimpo.length >= 2) {
+      const parciais = baseChapas.chapasCatalogo.filter(c =>
+        c.chapaNorm.includes(termoLimpo) || termoLimpo.includes(c.chapaNorm)
+      );
+      if (parciais.length) return parciais;
+    }
+  }
+
+  return [];
+}
+
+function buscarChapasParaCaixa(perguntaNorm, baseChapas) {
+  const qn = normBusca(perguntaNorm);
+  const modelosUnicos = Array.from(new Set(baseChapas.vinculos.map(v => v.modeloBase)))
+    .sort((a, b) => b.length - a.length);
+
+  const matches = [];
+  for (const mod of modelosUnicos) {
+    const mn = normBusca(mod);
+    const variantes = [mn];
+    if (mn.startsWith('cx ')) {
+      const semCx = mn.slice(3).trim();
+      variantes.push(`caixa ${semCx}`, `caixa de ${semCx}`);
+      if (semCx.length >= 2) variantes.push(semCx);
+    }
+
+    let melhorLen = 0;
+    for (const v of variantes) {
+      if (bateTermoExato(qn, v)) {
+        melhorLen = Math.max(melhorLen, v.length);
+      }
+    }
+    if (melhorLen > 0) {
+      matches.push({ len: melhorLen, modeloBase: mod });
+    }
+  }
+
+  if (matches.length) {
+    const maxLen = Math.max(...matches.map(m => m.len));
+    const escolhidos = new Set(matches.filter(m => m.len === maxLen).map(m => m.modeloBase));
+    return {
+      modelosEncontrados: Array.from(escolhidos),
+      vinculos: baseChapas.vinculos.filter(v => escolhidos.has(v.modeloBase))
+    };
+  }
+
+  // Fallback por trecho após "caixa" / "modelo" / "fazer" / "faz"
+  const mTrecho = qn.match(
+    /(?:caixa|modelo|fazer|fazem|faz|produzir|produzem|produz|fabricar|fabrica|para|pra)\s+(?:de\s+|da\s+|do\s+|a\s+|o\s+|uma\s+|um\s+)?([a-z0-9][a-z0-9\s.,/_-]{1,35})/
+  );
+  if (mTrecho) {
+    const termo = mTrecho[1]
+      .replace(/\b(usa|usam|precisa|precisam|quantas?|chapas?|qual|quais|em|no|na|com|hoje)\b/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (termo.length >= 3) {
+      const filtrados = baseChapas.vinculos.filter(v =>
+        v.modeloNorm.includes(termo) ||
+        v.modeloNorm.replace(/^cx\s+/, '').includes(termo)
+      );
+      if (filtrados.length) {
+        return {
+          modelosEncontrados: Array.from(new Set(filtrados.map(v => v.modeloBase))),
+          vinculos: filtrados
+        };
+      }
+    }
+  }
+
+  return { modelosEncontrados: [], vinculos: [] };
+}
+
+function extrairNomeCaixaFallback(perguntaOriginal) {
+  const s = normBusca(perguntaOriginal)
+    .replace(/[?!,;:\(\)\[\]{}"'`]+/g, ' ')
+    .replace(/\.(?!\d)/g, ' ');
+
+  const m = s.match(
+    /(?:caixa|modelo|fazer|fazem|faz|produzir|produzem|produz|fabricar|fabrica)\s+(?:de\s+|da\s+|do\s+|a\s+|o\s+|uma\s+|um\s+)?(.+)$/
+  );
+  if (!m) return '';
+
+  return m[1]
+    .replace(/^(?:caixas?|modelos?)\s+(?:de\s+|da\s+|do\s+)?/, '')
+    .replace(/^(?:caixas?|modelos?)\s+/, '')
+    .replace(/\b(usa|usam|precisa|precisam|quantas?\s+chapas?|qual\s+chapa|no\s+stockly|no\s+ecoflow|hoje)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const STOPWORDS_CATALOGO_ECO = new Set([
+  ...STOPWORDS_APRENDIZADO,
+  'chapa', 'chapas', 'caixa', 'caixas', 'modelo', 'modelos',
+  'faz', 'fazem', 'fazer', 'usa', 'usam', 'usar', 'utiliza', 'utilizam',
+  'produz', 'produzem', 'produzir', 'fabrica', 'fabricar', 'precisa', 'precisam',
+  'serve', 'servem', 'feita', 'feito', 'unidade', 'ecoflow', 'catalogo', 'stockly'
+]);
+
+async function buscarModeloNoCatalogoEcoflow(perguntaOriginal, perguntaNorm, baseChapas) {
+  try {
+    const [rows] = await ecoflowPool.query(`
+      SELECT id, nome
+      FROM itens_catalogo
+      WHERE nome IS NOT NULL AND TRIM(nome) <> ''
+      ORDER BY nome ASC
+    `);
+    if (!rows.length) return { itensEcoflow: [], vinculosRelacionados: [] };
+
+    const qn = normBusca(perguntaNorm || perguntaOriginal);
+    const trecho = normBusca(extrairNomeCaixaFallback(perguntaOriginal));
+    const tokensBusca = Array.from(
+      new Set(
+        (trecho || qn)
+          .replace(/[?!.,;:()[\]{}"'`]+/g, ' ')
+          .split(/\s+/)
+          .filter(t => t.length >= 2 && !STOPWORDS_CATALOGO_ECO.has(t))
+      )
+    );
+    const codigosBusca = extrairCodigosNumericos(trecho || qn);
+
+    // 1. Match direto: nome completo do item aparece na pergunta
+    const diretos = [];
+    for (const r of rows) {
+      const nomeNorm = normBusca(r.nome);
+      if (nomeNorm.length >= 2 && bateTermoExato(qn, nomeNorm)) {
+        diretos.push({ score: 100 + nomeNorm.length, item: r });
+      }
+    }
+
+    let escolhidos = [];
+    if (diretos.length) {
+      const maxScore = Math.max(...diretos.map(d => d.score));
+      escolhidos = diretos.filter(d => d.score === maxScore).map(d => d.item);
+    } else if (tokensBusca.length) {
+      // 2. Match por tokens significativos (exige que códigos numéricos da pergunta existam no nome)
+      const candidatos = [];
+      for (const r of rows) {
+        const nomeNorm = normBusca(r.nome);
+        if (codigosBusca.length && !codigosBusca.every(c => bateTermoExato(nomeNorm, c) || nomeNorm.includes(c))) {
+          continue;
+        }
+        const acertos = tokensBusca.filter(t => bateTermoExato(nomeNorm, t) || (t.length >= 4 && nomeNorm.includes(t)));
+        if (!acertos.length) continue;
+
+        const cobertura = acertos.length / tokensBusca.length;
+        if (cobertura >= 0.65 || (tokensBusca.length === 1 && acertos.length === 1)) {
+          candidatos.push({
+            score: cobertura * 100 - Math.abs(nomeNorm.length - (trecho || qn).length) * 0.1,
+            item: r
+          });
+        }
+      }
+      candidatos.sort((a, b) => b.score - a.score);
+      escolhidos = candidatos.slice(0, 10).map(c => c.item);
+    }
+
+    if (!escolhidos.length) {
+      return { itensEcoflow: [], vinculosRelacionados: [] };
+    }
+
+    // 3. Tenta cruzar os nomes achados no Ecoflow com vínculos já existentes no Stockly
+    const vinculosRelacionados = [];
+    const vistos = new Set();
+    if (baseChapas?.vinculos?.length) {
+      for (const ecoItem of escolhidos) {
+        const resMatch = buscarChapasParaCaixa(normBusca(ecoItem.nome), baseChapas);
+        for (const v of resMatch.vinculos) {
+          const k = `${v.chapaNorm}||${v.modeloNorm}`;
+          if (!vistos.has(k)) {
+            vistos.add(k);
+            vinculosRelacionados.push(v);
+          }
+        }
+      }
+    }
+
+    return { itensEcoflow: escolhidos, vinculosRelacionados };
+  } catch (err) {
+    console.warn('Assistente: aviso ao consultar itens_catalogo do Ecoflow:', err.message);
+    return { itensEcoflow: [], vinculosRelacionados: [] };
+  }
 }
 
 const SINONIMOS_COLUNAS = {
@@ -173,6 +761,8 @@ const SINONIMOS_COLUNAS = {
   'sugestao de compra': 'sug. compra',
   'sug compra': 'sug. compra',
   'saldo': 'saldo atual',
+  'qtd chapas': 'qtd chapas',
+  'chapas': 'qtd chapas',
   'estoque minimo': 'minimo',
   'previsao': 'prev. entrega',
   'previsao de entrega': 'prev. entrega',
@@ -239,7 +829,6 @@ function aplicarRemocaoColunas(q, relatorio, tabela) {
     }
   });
 
-  // Garante que ao menos 1 coluna permaneça no relatório
   if (!indicesRemover.size || indicesRemover.size >= relatorio.colunas.length) {
     return [];
   }
@@ -370,6 +959,9 @@ router.get('/sugestoes', async (req, res) => {
       } else if (item.estado_alerta === 'COMPRAR') {
         motivos.push(`Saldo em ${fmtQtd(saldo, item.unidade_estoque)} ${item.unidade_estoque} (mínimo: ${fmtQtd(minimo, item.unidade_estoque)}).`);
       }
+      if (item.categoria_slug === 'chapas' && item.qtd_chapas !== null && item.qtd_chapas !== undefined) {
+        motivos.push(`Em estoque: ${Number(item.qtd_chapas).toLocaleString('pt-BR')} chapas.`);
+      }
       if (diasCobertura !== null) motivos.push(`Padrão de saída estima cobertura de ~${diasCobertura} dias.`);
       if (item.lote_padrao_compra) motivos.push(`Lote padrão aprendido: ${Number(item.lote_padrao_compra).toLocaleString('pt-BR')} ${item.unidade_compra}.`);
       if (qtdTransito > 0) {
@@ -388,6 +980,7 @@ router.get('/sugestoes', async (req, res) => {
         fornecedor_id: item.fornecedor_id,
         fornecedor: item.fornecedor,
         saldo_atual: saldo,
+        qtd_chapas: item.qtd_chapas ?? null,
         estoque_minimo: minimo,
         unidade_estoque: item.unidade_estoque,
         unidade_compra: item.unidade_compra,
@@ -433,11 +1026,16 @@ router.get('/chips', async (req, res) => {
     };
 
     const [topPerguntas] = await stocklyPool.query(`
-      SELECT pergunta, COUNT(*) AS freq
-      FROM assistente_chat_logs
-      WHERE respondida = 1 AND CHAR_LENGTH(pergunta) <= 60
-      GROUP BY pergunta
-      ORDER BY freq DESC, MAX(criado_em) DESC
+      SELECT l.pergunta,
+             COUNT(*) AS freq,
+             COALESCE(MAX(a.aprovacoes), 0) AS aprovacoes
+      FROM assistente_chat_logs l
+      LEFT JOIN assistente_aprendizado a
+        ON a.ativo = 1
+       AND LOWER(TRIM(a.pergunta_original)) = LOWER(TRIM(l.pergunta))
+      WHERE l.respondida = 1 AND CHAR_LENGTH(l.pergunta) <= 60
+      GROUP BY l.pergunta
+      ORDER BY aprovacoes DESC, freq DESC, MAX(l.criado_em) DESC
       LIMIT 2
     `);
     for (const row of topPerguntas) {
@@ -473,8 +1071,9 @@ router.get('/chips', async (req, res) => {
 
     addChip('Sem estoque', 'Quais itens estão sem estoque?', 'base');
     addChip('Pedidos abertos', 'Pedidos em aberto', 'base');
+    addChip('Chapa Maleta GG', 'Qual chapa faz a caixa MALETA GG?', 'base');
+    addChip('Medida N45', 'Qual a medida da chapa N45 CONJUGADA?', 'base');
     addChip('Relatório estoque', 'Gerar relatório de estoque geral', 'base');
-    addChip('Fornecedores', 'Temos quantos fornecedores hoje?', 'base');
 
     res.json(chips);
   } catch (err) {
@@ -483,28 +1082,36 @@ router.get('/chips', async (req, res) => {
   }
 });
 
-// ==================== 3. HISTÓRICO SALVO (CONSULTA FUTURA VIA API) ====================
+// ==================== 3. HISTÓRICO SALVO (CONSULTA VIA API) ====================
 router.get('/chat/historico', async (req, res) => {
   try {
     const limite = Math.min(100, Math.max(5, Number(req.query.limite || 25)));
     const [rows] = await stocklyPool.query(`
-      SELECT id, usuario_id, usuario_nome, pergunta, intencao, respondida,
-             resposta_texto, resposta_tabela_json, resposta_acoes_json, criado_em
-      FROM assistente_chat_logs
-      WHERE resposta_texto IS NOT NULL
-      ORDER BY id DESC
+      SELECT l.id, l.usuario_id, l.usuario_nome, l.pergunta, l.intencao, l.respondida,
+             l.resposta_texto, l.resposta_tabela_json, l.resposta_acoes_json, l.criado_em,
+             (SELECT a.status
+              FROM assistente_aprendizado a
+              WHERE a.chat_log_id = l.id AND a.ativo = 1
+              ORDER BY a.atualizado_em DESC
+              LIMIT 1) AS status_feedback
+      FROM assistente_chat_logs l
+      WHERE l.resposta_texto IS NOT NULL
+      ORDER BY l.id DESC
       LIMIT ?
     `, [limite]);
 
     const historico = rows.reverse().map(r => ({
       id: r.id,
+      chat_log_id: r.id,
       usuario_nome: r.usuario_nome || 'Equipe',
       pergunta: r.pergunta,
+      pergunta_original: r.pergunta,
       intencao: r.intencao,
       respondida: Boolean(r.respondida),
       resposta: r.resposta_texto,
       tabela: parseJsonSafe(r.resposta_tabela_json, null),
       acoes: parseJsonSafe(r.resposta_acoes_json, []),
+      status_feedback: r.status_feedback || null,
       criado_em: r.criado_em
     }));
 
@@ -554,6 +1161,7 @@ router.post('/sinonimos', async (req, res) => {
     }
 
     await conn.commit();
+    agendarTreinoLeila('sinonimos', 1500);
 
     const listaFmt = termosOrigem.map(t => `"${t}"`).join(', ');
     res.status(201).json({
@@ -585,9 +1193,8 @@ router.post('/chapa-caixas', async (req, res) => {
 
     const modelos = Array.from(
       new Set(
-        modelosRaw
-          .split(/[,;\n]+/)
-          .map(m => m.trim().slice(0, 160))
+        splitModelosLista(modelosRaw)
+          .map(m => m.slice(0, 160))
           .filter(Boolean)
       )
     );
@@ -601,6 +1208,12 @@ router.post('/chapa-caixas', async (req, res) => {
     await conn.beginTransaction();
 
     for (const modelo of modelos) {
+      const info = parseInfoModelo(modelo, observacao || '');
+      const modeloFormatado = info.qtdPorCaixa === 2
+        ? `${info.modeloBase} (2 chapas)`
+        : info.modeloBase;
+      const obsFinal = observacao || (info.qtdPorCaixa === 2 ? 'Utiliza 2 chapas por unidade (2x)' : null);
+
       await conn.query(`
         INSERT INTO assistente_chapa_caixas
           (chapa_codigo, chapa_normalizada, modelo_caixa, observacao, criado_por_nome)
@@ -608,10 +1221,11 @@ router.post('/chapa-caixas', async (req, res) => {
         ON DUPLICATE KEY UPDATE
           chapa_codigo = VALUES(chapa_codigo),
           observacao = COALESCE(VALUES(observacao), observacao)
-      `, [chapaCodigo, chapaNorm, modelo, observacao, req.user?.nome || 'Equipe']);
+      `, [chapaCodigo, chapaNorm, modeloFormatado, obsFinal, req.user?.nome || 'Equipe']);
     }
 
     await conn.commit();
+    agendarTreinoLeila('chapa-caixas', 1500);
 
     res.status(201).json({
       message:
@@ -630,7 +1244,290 @@ router.post('/chapa-caixas', async (req, res) => {
   }
 });
 
-// ==================== 5. CHAT INTERATIVO (COM SUPORTE A RELATÓRIOS & CHAPA->CAIXAS) ====================
+// ==================== 4C. FEEDBACK DINÂMICO (APROVAR OU CORRIGIR RESPOSTA) ====================
+router.post('/feedback', async (req, res) => {
+  const conn = await stocklyPool.getConnection();
+  try {
+    const {
+      chat_log_id = null,
+      pergunta_original = '',
+      resposta_anterior = '',
+      intencao = null,
+      status = 'APROVADA',
+      tipo_correcao = 'RESPOSTA_DIRETA',
+      resposta_corrigida = '',
+      palavras_chave = '',
+      chapa = '',
+      caixa = '',
+      qtd_chapas_caixa = 1,
+      acao_chapa_caixa = 'SALVAR',
+      medida = '',
+      observacao = '',
+      termo_origem = '',
+      termo_destino = '',
+      sinonimo_tipo = 'GERAL'
+    } = req.body || {};
+
+    const perguntaLimpa = String(pergunta_original || '').trim().slice(0, 500);
+    const perguntaNorm = normPerguntaKey(perguntaLimpa);
+    const statusValido = status === 'CORRIGIDA' ? 'CORRIGIDA' : 'APROVADA';
+    const userNome = req.user?.nome || 'Equipe';
+    const userId = req.user?.id || null;
+
+    if (!perguntaNorm && statusValido === 'APROVADA') {
+      return res.status(400).json({ error: 'Pergunta original não informada para aprovação.' });
+    }
+
+    await conn.beginTransaction();
+
+    // ---------- MODO 1: APROVAR RESPOSTA COMO CERTA ----------
+    if (statusValido === 'APROVADA') {
+      await conn.query(`
+        INSERT INTO assistente_aprendizado
+          (chat_log_id, pergunta_original, pergunta_normalizada, intencao, status, tipo_correcao,
+           resposta_anterior, aprovacoes, criado_por_id, criado_por_nome)
+        VALUES (?, ?, ?, ?, 'APROVADA', 'APROVACAO', ?, 1, ?, ?)
+        ON DUPLICATE KEY UPDATE
+          aprovacoes = aprovacoes + 1,
+          resposta_anterior = COALESCE(VALUES(resposta_anterior), resposta_anterior),
+          chat_log_id = COALESCE(VALUES(chat_log_id), chat_log_id),
+          ativo = 1
+      `, [chat_log_id || null, perguntaLimpa, perguntaNorm, intencao, resposta_anterior || null, userId, userNome]);
+
+      if (chat_log_id) {
+        await conn.query('UPDATE assistente_chat_logs SET respondida = 1 WHERE id = ?', [chat_log_id]);
+      }
+
+      await conn.commit();
+      agendarTreinoLeila('feedback_aprovacao', 2000);
+      return res.json({
+        ok: true,
+        status: 'APROVADA',
+        message: 'Resposta aprovada! A Leila registrou essa confirmação.'
+      });
+    }
+
+    // ---------- MODO 2: CORRIGIR INFORMAÇÃO (DINÂMICO POR TIPO) ----------
+    let msgRetorno = 'Correção salva! A Leila já vai usar isso nas próximas perguntas.';
+
+    if (tipo_correcao === 'RESPOSTA_DIRETA') {
+      const respCorrigida = String(resposta_corrigida || '').trim();
+      const chavesLimpas = String(palavras_chave || '').trim() || null;
+
+      if (!perguntaNorm || !respCorrigida) {
+        await conn.rollback();
+        return res.status(400).json({ error: 'Informe a pergunta e a resposta correta para ensinar a Leila.' });
+      }
+
+      await conn.query(`
+        INSERT INTO assistente_aprendizado
+          (chat_log_id, pergunta_original, pergunta_normalizada, palavras_chave, intencao,
+           status, tipo_correcao, resposta_anterior, resposta_corrigida,
+           criado_por_id, criado_por_nome, ativo)
+        VALUES (?, ?, ?, ?, ?, 'CORRIGIDA', 'RESPOSTA_DIRETA', ?, ?, ?, ?, 1)
+        ON DUPLICATE KEY UPDATE
+          pergunta_original = VALUES(pergunta_original),
+          palavras_chave = VALUES(palavras_chave),
+          resposta_anterior = VALUES(resposta_anterior),
+          resposta_corrigida = VALUES(resposta_corrigida),
+          status = 'CORRIGIDA',
+          ativo = 1,
+          criado_por_id = VALUES(criado_por_id),
+          criado_por_nome = VALUES(criado_por_nome)
+      `, [
+        chat_log_id || null, perguntaLimpa, perguntaNorm, chavesLimpas, intencao,
+        resposta_anterior || null, respCorrigida, userId, userNome
+      ]);
+
+      msgRetorno = 'Resposta corrigida e salva! Na próxima vez que perguntarem, a Leila já responde atualizado.';
+    } else if (tipo_correcao === 'CHAPA_CAIXAS') {
+      const chapaCod = String(chapa || '').trim().toUpperCase().slice(0, 80);
+      const chapaNorm = normChapa(chapaCod);
+      const modelos = Array.from(new Set(splitModelosLista(caixa).map(m => m.slice(0, 140)).filter(Boolean)));
+      const qtdNum = Number(qtd_chapas_caixa) === 2 ? 2 : 1;
+      const medLimpa = String(medida || '').trim();
+      const obsExtra = String(observacao || '').trim();
+
+      if (!chapaNorm || !modelos.length) {
+        await conn.rollback();
+        return res.status(400).json({ error: 'Informe a chapa e pelo menos um modelo de caixa.' });
+      }
+
+      for (const modRaw of modelos) {
+        const info = parseInfoModelo(modRaw, '');
+        const baseMod = info.modeloBase;
+        const variante1x = baseMod;
+        const variante2x = `${baseMod} (2 chapas)`;
+
+        // Remove variantes antigas (1x ou 2x) para não duplicar nem manter vínculo errado
+        await conn.query(
+          `DELETE FROM assistente_chapa_caixas
+           WHERE chapa_normalizada = ? AND modelo_caixa IN (?, ?)`,
+          [chapaNorm, variante1x, variante2x]
+        );
+
+        if (acao_chapa_caixa !== 'REMOVER') {
+          const modeloFinal = qtdNum === 2 ? variante2x : variante1x;
+          const partesObs = [
+            qtdNum === 2 ? 'Utiliza 2 chapas por unidade (2x)' : 'Utiliza 1 chapa por unidade',
+            medLimpa ? `Medida: ${medLimpa.replace(/\s*mm$/i, '')} mm` : null,
+            obsExtra || null
+          ].filter(Boolean);
+
+          await conn.query(`
+            INSERT INTO assistente_chapa_caixas
+              (chapa_codigo, chapa_normalizada, modelo_caixa, observacao, criado_por_nome)
+            VALUES (?, ?, ?, ?, ?)
+          `, [chapaCod, chapaNorm, modeloFinal, partesObs.join(' | ').slice(0, 255), userNome]);
+        }
+      }
+
+      // Sincroniza insumos.chapa_modelos quando a chapa existir no catálogo
+      const [insChapas] = await conn.query(`
+        SELECT i.id, i.modelo, i.chapa_modelos
+        FROM insumos i
+        JOIN categorias_insumo c ON c.id = i.categoria_id
+        WHERE c.slug = 'chapas' AND i.ativo = 1
+      `);
+      for (const row of insChapas) {
+        if (normChapa(row.modelo) !== chapaNorm) continue;
+        let listaAtual = splitModelosLista(row.chapa_modelos || '');
+        for (const modRaw of modelos) {
+          const baseNorm = normBusca(parseInfoModelo(modRaw, '').modeloBase);
+          listaAtual = listaAtual.filter(item => normBusca(parseInfoModelo(item, '').modeloBase) !== baseNorm);
+          if (acao_chapa_caixa !== 'REMOVER') {
+            const baseMod = parseInfoModelo(modRaw, '').modeloBase;
+            listaAtual.push(qtdNum === 2 ? `${baseMod} (2 chapas)` : baseMod);
+          }
+        }
+        await conn.query('UPDATE insumos SET chapa_modelos = ? WHERE id = ?', [listaAtual.join(', ') || null, row.id]);
+      }
+
+      if (perguntaNorm) {
+        await conn.query(`
+          INSERT INTO assistente_aprendizado
+            (chat_log_id, pergunta_original, pergunta_normalizada, intencao, status, tipo_correcao,
+             resposta_anterior, dados_json, criado_por_id, criado_por_nome, ativo)
+          VALUES (?, ?, ?, ?, 'CORRIGIDA', 'CHAPA_CAIXAS', ?, ?, ?, ?, 1)
+          ON DUPLICATE KEY UPDATE
+            dados_json = VALUES(dados_json),
+            resposta_anterior = VALUES(resposta_anterior),
+            ativo = 1
+        `, [
+          chat_log_id || null, perguntaLimpa, perguntaNorm, intencao, resposta_anterior || null,
+          JSON.stringify({ chapa: chapaCod, modelos, qtd_chapas_caixa: qtdNum, acao: acao_chapa_caixa, medida: medLimpa }),
+          userId, userNome
+        ]);
+      }
+
+      msgRetorno = acao_chapa_caixa === 'REMOVER'
+        ? `Vínculo removido da chapa ${chapaCod}! A Leila já atualizou a base.`
+        : `Chapa ${chapaCod} atualizada (${qtdNum === 2 ? '2 chapas / 2x' : '1 chapa'})! A Leila já vai considerar nas próximas perguntas.`;
+    } else if (tipo_correcao === 'MEDIDA_CHAPA') {
+      const chapaCod = String(chapa || '').trim().toUpperCase().slice(0, 80);
+      const chapaNorm = normChapa(chapaCod);
+      const medLimpa = String(medida || '').trim().replace(/\s*mm$/i, '');
+
+      if (!chapaNorm || !medLimpa) {
+        await conn.rollback();
+        return res.status(400).json({ error: 'Informe a chapa e a medida correta (ex.: 470 x 855).' });
+      }
+
+      // 1. Atualiza no catálogo de insumos (se existir)
+      const [insChapas] = await conn.query(`
+        SELECT i.id, i.modelo
+        FROM insumos i
+        JOIN categorias_insumo c ON c.id = i.categoria_id
+        WHERE c.slug = 'chapas' AND i.ativo = 1
+      `);
+      for (const row of insChapas) {
+        if (normChapa(row.modelo) === chapaNorm) {
+          await conn.query('UPDATE insumos SET medida = ? WHERE id = ?', [medLimpa, row.id]);
+        }
+      }
+
+      // 2. Atualiza nas observações de assistente_chapa_caixas
+      const [accRows] = await conn.query(
+        'SELECT id, observacao FROM assistente_chapa_caixas WHERE chapa_normalizada = ?',
+        [chapaNorm]
+      );
+      for (const row of accRows) {
+        const obsAtual = String(row.observacao || '');
+        const novaObs = /Medidas?:\s*[^|]+/i.test(obsAtual)
+          ? obsAtual.replace(/Medidas?:\s*[^|]+/i, `Medida: ${medLimpa} mm`)
+          : [obsAtual, `Medida: ${medLimpa} mm`].filter(Boolean).join(' | ');
+        await conn.query('UPDATE assistente_chapa_caixas SET observacao = ? WHERE id = ?', [novaObs.slice(0, 255), row.id]);
+      }
+
+      // 3. Salva registro estruturado para garantir persistência mesmo em chapas fora do catálogo
+      const keyMed = `medida:${chapaNorm}`;
+      await conn.query(`
+        INSERT INTO assistente_aprendizado
+          (chat_log_id, pergunta_original, pergunta_normalizada, intencao, status, tipo_correcao,
+           resposta_anterior, resposta_corrigida, dados_json, criado_por_id, criado_por_nome, ativo)
+        VALUES (?, ?, ?, ?, 'CORRIGIDA', 'MEDIDA_CHAPA', ?, ?, ?, ?, ?, 1)
+        ON DUPLICATE KEY UPDATE
+          resposta_corrigida = VALUES(resposta_corrigida),
+          dados_json = VALUES(dados_json),
+          ativo = 1
+      `, [
+        chat_log_id || null, perguntaLimpa || `Medida da chapa ${chapaCod}`, keyMed, 'MEDIDA_CHAPA',
+        resposta_anterior || null, `${medLimpa} mm`,
+        JSON.stringify({ chapa: chapaCod, medida: medLimpa }),
+        userId, userNome
+      ]);
+
+      msgRetorno = `Medida da chapa ${chapaCod} atualizada para ${medLimpa} mm!`;
+    } else if (tipo_correcao === 'SINONIMO') {
+      const destino = normalizar(termo_destino || '');
+      const tipoSin = ['FORNECEDOR', 'MATERIAL', 'MEDIDA', 'GERAL'].includes(sinonimo_tipo) ? sinonimo_tipo : 'GERAL';
+      const origens = Array.from(
+        new Set(
+          splitModelosLista(termo_origem)
+            .map(t => normalizar(t).slice(0, 100))
+            .filter(t => t && t !== destino)
+        )
+      );
+
+      if (!origens.length || !destino) {
+        await conn.rollback();
+        return res.status(400).json({ error: 'Informe as palavras-chave/apelidos e o significado oficial no Stockly.' });
+      }
+
+      for (const termo of origens) {
+        await conn.query(`
+          INSERT INTO assistente_sinonimos (termo_origem, termo_destino, tipo, origem, criado_por_nome)
+          VALUES (?, ?, ?, 'MANUAL', ?)
+          ON DUPLICATE KEY UPDATE
+            termo_destino = VALUES(termo_destino),
+            tipo = VALUES(tipo),
+            origem = 'MANUAL'
+        `, [termo, destino, tipoSin, userNome]);
+      }
+
+      msgRetorno = `Sinônimo salvo globalmente (${origens.join(', ')} → ${destino})!`;
+    } else {
+      await conn.rollback();
+      return res.status(400).json({ error: 'Tipo de correção inválido.' });
+    }
+
+    if (chat_log_id) {
+      await conn.query('UPDATE assistente_chat_logs SET respondida = 1 WHERE id = ?', [chat_log_id]);
+    }
+
+    await conn.commit();
+    agendarTreinoLeila(`feedback_${tipo_correcao.toLowerCase()}`, 1500);
+    res.status(201).json({ ok: true, status: 'CORRIGIDA', tipo_correcao, message: msgRetorno });
+  } catch (err) {
+    await conn.rollback();
+    console.error('Erro salvar feedback da Leila:', err);
+    res.status(500).json({ error: 'Não foi possível salvar o aprendizado.' });
+  } finally {
+    conn.release();
+  }
+});
+
+// ==================== 5. CHAT INTERATIVO (ESTOQUE, CHAPA<->CAIXA, MEDIDAS & RELATÓRIOS) ====================
 router.post('/chat', async (req, res) => {
   try {
     const perguntaOriginal = String(req.body.pergunta || '').trim();
@@ -661,10 +1558,9 @@ router.post('/chat', async (req, res) => {
       stocklyPool.query(
         'UPDATE assistente_sinonimos SET usos = usos + 1 WHERE id IN (?)',
         [sinonimosUsadosIds]
-      ).catch(() => {});
+      ).catch(() => { });
     }
 
-    // Detecta pedido explícito de exportação Excel/PDF no texto
     const querExcel = /\b(excel|xlsx|planilha|xls)\b/.test(q);
     const querPdf = /\b(pdf)\b/.test(q);
     const formatoSolicitado = querExcel ? 'excel' : (querPdf ? 'pdf' : null);
@@ -676,24 +1572,60 @@ router.post('/chat', async (req, res) => {
     const [categorias] = await stocklyPool.query('SELECT id, nome, slug FROM categorias_insumo WHERE ativo = 1');
     const [insumos] = await stocklyPool.query('SELECT DISTINCT modelo FROM insumos WHERE ativo = 1');
 
-    const fornecedorMatch = fornecedores.find(f => q.includes(normalizar(f.nome)));
-    const medidaMatch = extrairMedida(q);
-    const materialMatch = /\bbranc[ao]s?\b/.test(q) ? 'BRANCO' : /\bpard[ao]s?\b/.test(q) ? 'PARDO' : null;
+    const ctxRecente = await buscarContextoRecente(req.user?.id, 15);
+    const ctxEnt = ctxRecente?.entidades || {};
+
+    let fornecedorMatch = fornecedores.find(f => q.includes(normalizar(f.nome))) || null;
+    let medidaMatch = extrairMedida(q);
+    let materialMatch = /\bbranc[ao]s?\b/.test(q) ? 'BRANCO' : /\bpard[ao]s?\b/.test(q) ? 'PARDO' : null;
 
     const modelosOrdenados = insumos
       .map(i => i.modelo)
       .filter(Boolean)
       .sort((a, b) => b.length - a.length);
-    const modeloMatch = modelosOrdenados.find(m => q.includes(normalizar(m))) || null;
+    let modeloMatch = modelosOrdenados.find(m => bateTermoExato(normBusca(q), normBusca(m))) || null;
 
-    const categoriaMatch = categorias.find(c =>
+    let categoriaMatch = categorias.find(c =>
       q.includes(normalizar(c.nome)) ||
       q.includes(c.slug.replace('-', ' ')) ||
       (c.slug === 'chapas' && /\b(chapa|chapas|pallet|pallets|palete|paletes)\b/.test(q)) ||
       (c.slug === 'filme-stretch' && /\b(filme|stretch)\b/.test(q)) ||
       (c.slug === 'fita-adesiva' && /\b(durex|adesiva)\b/.test(q)) ||
       (c.slug === 'fita-arquear' && /\barquear\b/.test(q))
-    );
+    ) || null;
+
+    const temReferenciaAnterior =
+      Boolean(ctxRecente) && (
+        /\b(dela|dele|delas|deles|nela|nele|nessa|nesse|nesta|neste|dessa|desse|desta|deste|disso|nisso|mesma|mesmo|essa|esse|esta|este|ela|ele|anterior)\b/.test(q) ||
+        /^\s*e\s+/.test(q)
+      );
+
+    // Ex.: usuário pergunta "Gera um Excel disso" ou "Manda em PDF" logo após uma consulta
+    let perguntaBaseBusca = perguntaOriginal;
+    let expandiuContextoExportacao = false;
+    const semNovoAssunto = !fornecedorMatch && !medidaMatch && !modeloMatch && !materialMatch && !categoriaMatch;
+    if (
+      ctxRecente?.pergunta &&
+      semNovoAssunto &&
+      !querEstoqueGeral &&
+      (Boolean(formatoSolicitado) || /\b(remov(?:er|a)|tir(?:ar|e)|exclu(?:ir|a)|ocult(?:ar|e)|sem\s+as?\s+colunas?)\b/.test(q))
+    ) {
+      expandiuContextoExportacao = true;
+      perguntaBaseBusca = `${ctxRecente.pergunta} ${perguntaOriginal}`.trim();
+      q = `${normalizar(ctxRecente.pergunta)} ${q}`.trim();
+      fornecedorMatch = fornecedores.find(f => q.includes(normalizar(f.nome))) || null;
+      medidaMatch = extrairMedida(q);
+      materialMatch = /\bbranc[ao]s?\b/.test(q) ? 'BRANCO' : /\bpard[ao]s?\b/.test(q) ? 'PARDO' : null;
+      modeloMatch = modelosOrdenados.find(m => bateTermoExato(normBusca(q), normBusca(m))) || null;
+      categoriaMatch = categorias.find(c =>
+        q.includes(normalizar(c.nome)) ||
+        q.includes(c.slug.replace('-', ' ')) ||
+        (c.slug === 'chapas' && /\b(chapa|chapas|pallet|pallets|palete|paletes)\b/.test(q)) ||
+        (c.slug === 'filme-stretch' && /\b(filme|stretch)\b/.test(q)) ||
+        (c.slug === 'fita-adesiva' && /\b(durex|adesiva)\b/.test(q)) ||
+        (c.slug === 'fita-arquear' && /\barquear\b/.test(q))
+      ) || null;
+    }
 
     const entidades = {
       fornecedor: fornecedorMatch?.nome || null,
@@ -701,27 +1633,114 @@ router.post('/chat', async (req, res) => {
       modelo: modeloMatch,
       material: materialMatch,
       categoria: categoriaMatch?.nome || null,
-      formato_solicitado: formatoSolicitado
+      chapa: null,
+      caixa: null,
+      chapas_encontradas: [],
+      formato_solicitado: formatoSolicitado,
+      usou_contexto: expandiuContextoExportacao
     };
 
+    const nomeUser = primeiroNome(req.user);
+    const chamarNome = nomeUser && Math.random() < 0.45 ? `, ${nomeUser}` : '';
     const mencionaEstoque = /\b(estoque|saldo|pallet|pallets|palete|paletes)\b/.test(q);
-
+    const mencionaPedido = /\b(pedido|pedidos|chegando|transito|aberto|abertos|entrega|entregas|comprei)\b/.test(q);
+    const mencionaSemEstoque = /\b(sem estoque|zerado|zerados|faltando|acabou)\b/.test(q);
     const modExato = modeloMatch && bateValorChapa(q, [modeloMatch]) ? modeloMatch : null;
 
-    const perguntaChapaCaixas =
-      /\b(caixa|caixas|modelo|modelos|referencia|referencias|produz|produzem|faz|fazem|serve|servem|usa|usam|fabrica|fabricar)\b/.test(q) &&
-      (/\b(chapa|chapas|tamanho|[a-z]{1,2}\d{1,3})\b/.test(q) || Boolean(modExato) || Boolean(medidaMatch)) &&
+    const qLimpaSaudacao = q.replace(/[!?.,;:]+/g, ' ').replace(/\s+/g, ' ').trim();
+    const semEntidades = !fornecedorMatch && !medidaMatch && !modeloMatch && !materialMatch && !categoriaMatch && !mencionaEstoque && !mencionaPedido && !mencionaSemEstoque;
+
+    const ehSaudacao =
+      semEntidades &&
+      /^(?:oi|ola|opa|eai|e ai|fala|salve|hey|bom dia|boa tarde|boa noite)(?:\s+(?:leila|tudo bem|tudo bom|tudo certo|blz|beleza|como vai|td bem|td certo))*$/.test(qLimpaSaudacao);
+
+    const ehAgradecimento =
+      semEntidades &&
+      /^(?:obrigad[oa]|obg|valeu|vlw|show|perfeito|top|maravilha|otimo|beleza|blz|tmj|massa|brigado|brigada|muito obrigad[oa]|show de bola)(?:\s+(?:leila|demais|mesmo|viu|amiga))?$/.test(qLimpaSaudacao);
+
+    const ehAjuda =
+      semEntidades &&
+      /\b(ajuda|ajudar|o que voce faz|como funciona|o que posso perguntar|comandos|menu)\b/.test(qLimpaSaudacao);
+
+    // 1) "Qual a medida da chapa X?" / "Quanto mede a chapa X?" / "Qual a medida delas?"
+    const perguntaMedidaChapa =
       !mencionaEstoque &&
-      !/\b(pedido|pedidos|sem estoque|zerado|zerados)\b/.test(q);
+      !mencionaPedido &&
+      !mencionaSemEstoque &&
+      (
+        (/\b(medida|medidas|dimensao|dimensoes|milimetro|milimetros|mm)\b/.test(q) &&
+          (/\b(qual|quais|quanto|chapa|chapas)\b/.test(q) || /\bmedidas?\s+d[aeo]\b/.test(q))) ||
+        /\bquanto\s+mede\b/.test(q) ||
+        /\bqual\s+(?:e\s+)?(?:a|o)\s+tamanho\s+(?:em\s+mm\s+)?d[aeo]\s+chapa\b/.test(q)
+      );
+
+    // 2) "Quantas chapas faz a caixa X?" / "E quantas chapas usa?"
+    const perguntaQuantasChapasCaixa =
+      !mencionaEstoque &&
+      !mencionaPedido &&
+      !mencionaSemEstoque &&
+      !/\b(temos|tem|ha|existe|existem|disponivel|disponiveis)\b/.test(q) &&
+      (
+        (
+          /\bquantas?\s+chapas?\b/.test(q) &&
+          (
+            /\b(faz|fazem|fazer|usa|usam|usar|utiliza|utilizam|precisa|precisam|vao|vai|produz|produzem|produzir|fabrica|fabricar|gasta|gastam|leva|levam)\b/.test(q) ||
+            /\b(caixa|caixas|modelo|modelos|maleta|orbi|otv|calzone|balde|combo|stuffed|retangular|quadrada|hamburguer|alca|cesta|metro|flexmaker|kordsa|nova\s+forma|pizza|bolo)\b/.test(q)
+          )
+        ) ||
+        /\b(usa|usam|precisa|precisam|leva|levam|utiliza|utilizam|feita\s+com)\s+(?:2|duas|1|uma)\s+chapas?\b/.test(q)
+      );
+
+    // 3) "Qual chapa faz a caixa X?" / "Quais chapas fazem X?"
+    const perguntaCaixaParaChapa =
+      !mencionaEstoque &&
+      !mencionaPedido &&
+      !mencionaSemEstoque &&
+      !perguntaMedidaChapa &&
+      !perguntaQuantasChapasCaixa &&
+      (
+        /\b(?:qual|quais|que)\s+(?:e\s+a\s+|sao\s+as\s+)?chapas?\b/.test(q) ||
+        /\bcom\s+(?:qual|quais|que)\s+chapas?\b/.test(q) ||
+        /\bchapa\s+(?:que\s+)?(?:faz|fazem|produz|produzem|usa|usam|serve|servem|fabrica)\b/.test(q)
+      ) &&
+      /\b(faz|fazem|fazer|produz|produzem|produzir|usa|usam|usar|utiliza|utilizam|serve|servem|fabrica|fabricar|caixa|caixas|modelo|modelos|feita|feito)\b/.test(q);
+
+    // 4) "Quais caixas a chapa X faz?" / "Quais caixas ela faz?"
+    const perguntaChapaCaixas =
+      !mencionaEstoque &&
+      !mencionaPedido &&
+      !mencionaSemEstoque &&
+      !perguntaMedidaChapa &&
+      !perguntaQuantasChapasCaixa &&
+      !perguntaCaixaParaChapa &&
+      /\b(caixa|caixas|modelo|modelos|referencia|referencias|produz|produzem|faz|fazem|serve|servem|usa|usam|fabrica|fabricar)\b/.test(q) &&
+      (
+        /\b(chapa|chapas|tamanho|[a-z]{1,2}\d{1,3})\b/.test(q) ||
+        Boolean(modExato) ||
+        Boolean(medidaMatch) ||
+        Boolean(temReferenciaAnterior && (ctxEnt.chapa || ctxEnt.medida))
+      );
 
     let intencao = 'CONSULTA_ESTOQUE';
-    if (perguntaChapaCaixas) {
+    if (ehSaudacao) {
+      intencao = 'SAUDACAO';
+    } else if (ehAgradecimento) {
+      intencao = 'AGRADECIMENTO';
+    } else if (ehAjuda) {
+      intencao = 'AJUDA';
+    } else if (perguntaMedidaChapa) {
+      intencao = 'MEDIDA_CHAPA';
+    } else if (perguntaQuantasChapasCaixa) {
+      intencao = 'QUANTAS_CHAPAS_CAIXA';
+    } else if (perguntaCaixaParaChapa) {
+      intencao = 'CAIXA_CHAPAS';
+    } else if (perguntaChapaCaixas) {
       intencao = 'CHAPA_CAIXAS';
     } else if (/\b(padrao|padroes|prazo|atraso|confiabilidade|demora|media|aprender|aprendeu)\b/.test(q)) {
       intencao = 'PADROES';
-    } else if (/\b(pedido|pedidos|chegando|transito|aberto|abertos|entrega|entregas|comprei)\b/.test(q)) {
+    } else if (mencionaPedido) {
       intencao = 'CONSULTA_PEDIDOS';
-    } else if (/\b(sem estoque|zerado|zerados|faltando|acabou)\b/.test(q)) {
+    } else if (mencionaSemEstoque) {
       intencao = 'SEM_ESTOQUE';
     } else if (/\b(comprar|abaixo do minimo|repor|reposicao|alerta|alertas)\b/.test(q)) {
       intencao = 'COMPRAR';
@@ -751,6 +1770,61 @@ router.post('/chat', async (req, res) => {
       intencao = 'CONSULTA_INSUMOS';
     }
 
+    // Herança de contexto para consultas de estoque, pedidos e prazos de fornecedor
+    if (ctxRecente && !querEstoqueGeral) {
+      if (intencao === 'PADROES' && !fornecedorMatch && temReferenciaAnterior && ctxEnt.fornecedor) {
+        fornecedorMatch = fornecedores.find(f => normalizar(f.nome) === normalizar(ctxEnt.fornecedor)) || null;
+        if (fornecedorMatch) {
+          entidades.fornecedor = fornecedorMatch.nome;
+          entidades.usou_contexto = true;
+        }
+      } else if (
+        intencao === 'CONSULTA_PEDIDOS' &&
+        !fornecedorMatch && !medidaMatch && !modeloMatch &&
+        temReferenciaAnterior
+      ) {
+        if (ctxEnt.fornecedor) {
+          fornecedorMatch = fornecedores.find(f => normalizar(f.nome) === normalizar(ctxEnt.fornecedor)) || null;
+          if (fornecedorMatch) entidades.fornecedor = fornecedorMatch.nome;
+        }
+        if (ctxEnt.chapa || ctxEnt.modelo) {
+          const alvoMod = ctxEnt.chapa || ctxEnt.modelo;
+          modeloMatch = modelosOrdenados.find(m => normChapa(m) === normChapa(alvoMod)) || null;
+          if (modeloMatch) entidades.modelo = modeloMatch;
+        }
+        if (!modeloMatch && ctxEnt.medida) {
+          medidaMatch = extrairMedida(ctxEnt.medida);
+          if (medidaMatch) entidades.medida = medidaMatch.direta;
+        }
+        if (fornecedorMatch || modeloMatch || medidaMatch) entidades.usou_contexto = true;
+      } else if (
+        intencao === 'CONSULTA_ESTOQUE' &&
+        !fornecedorMatch && !medidaMatch && !modeloMatch && !categoriaMatch &&
+        (temReferenciaAnterior || Boolean(materialMatch))
+      ) {
+        if (ctxEnt.chapa || ctxEnt.modelo) {
+          const alvoMod = ctxEnt.chapa || ctxEnt.modelo;
+          modeloMatch = modelosOrdenados.find(m => normChapa(m) === normChapa(alvoMod)) || null;
+          if (modeloMatch) entidades.modelo = modeloMatch;
+        }
+        if (!modeloMatch && ctxEnt.medida) {
+          medidaMatch = extrairMedida(ctxEnt.medida);
+          if (medidaMatch) entidades.medida = medidaMatch.direta;
+        }
+        if (!modeloMatch && !medidaMatch && ctxEnt.fornecedor) {
+          fornecedorMatch = fornecedores.find(f => normalizar(f.nome) === normalizar(ctxEnt.fornecedor)) || null;
+          if (fornecedorMatch) entidades.fornecedor = fornecedorMatch.nome;
+        }
+        if (!modeloMatch && !medidaMatch && !fornecedorMatch && ctxEnt.categoria) {
+          categoriaMatch = categorias.find(c => normalizar(c.nome) === normalizar(ctxEnt.categoria)) || null;
+          if (categoriaMatch) entidades.categoria = categoriaMatch.nome;
+        }
+        if (modeloMatch || medidaMatch || fornecedorMatch || categoriaMatch) {
+          entidades.usou_contexto = true;
+        }
+      }
+    }
+
     let resposta = '';
     let tabela = null;
     let relatorio = null;
@@ -758,46 +1832,443 @@ router.post('/chat', async (req, res) => {
     let respondida = 1;
     let podeEnsinarChapa = false;
     let chapaSugerida = null;
+    let caixaSugerida = '';
+    let aprendizadoUsado = null;
 
-    if (intencao === 'CHAPA_CAIXAS') {
+    // Verifica primeiro se já existe uma resposta corrigida/ensinada diretamente para essa pergunta
+    const regraDireta = await buscarAprendizadoDireto(perguntaOriginal, q);
+    if (regraDireta) {
+      intencao = 'APRENDIZADO_DIRETO';
+      aprendizadoUsado = regraDireta;
+      resposta = regraDireta.resposta_corrigida;
+      stocklyPool.query(
+        'UPDATE assistente_aprendizado SET usos = usos + 1 WHERE id = ?',
+        [regraDireta.id]
+      ).catch(() => { });
+    } else if (intencao === 'SAUDACAO') {
+      const turno = saudacaoTurno();
+      const nome = nomeUser ? `, ${nomeUser}` : '';
+      resposta = pick([
+        `${turno}${nome}! Tudo certo por aí? O que você quer consultar hoje — estoque, alguma chapa ou pedido em aberto?`,
+        `Oi${nome}! Por aqui tá tudo pronto. Pode mandar o que precisar sobre chapas, medidas, estoque ou compras.`,
+        `${turno}${nome}! Como posso te ajudar agora? Posso checar saldo de chapas, ver qual chapa faz cada caixa ou puxar um relatório rapidinho.`
+      ]);
+    } else if (intencao === 'AGRADECIMENTO') {
+      const nome = nomeUser ? `, ${nomeUser}` : '';
+      resposta = pick([
+        `Imagina${nome}! Qualquer coisa é só chamar por aqui.`,
+        `Por nada! Se precisar consultar outra chapa ou puxar um Excel/PDF, tô por aqui.`,
+        `Disponha${nome}! Se pintar mais alguma dúvida na operação, pode mandar.`
+      ]);
+    } else if (intencao === 'AJUDA') {
+      resposta = pick([
+        `Posso te ajudar rapidinho com o dia a dia do estoque e produção! Você pode perguntar coisas como:\n• *"Qual chapa faz a caixa MALETA GG?"*\n• *"Quantas chapas faz a CX RETANGULAR M?"*\n• *"Qual a medida da chapa N45 CONJUGADA?"*\n• *"Estoque de 417 x 725"* ou *"Quais itens estão sem estoque?"*\n• *"Gerar Excel do estoque geral"*`,
+        `Tô aqui pra agilizar suas consultas! Pode me perguntar sobre **estoque atual (pallets e chapas)**, **pedidos em aberto**, **prazos de fornecedores**, **medidas das chapas** e **qual chapa faz cada modelo de caixa** (incluindo os modelos 2x). Se quiser, também exporto tudo em **Excel** ou **PDF**.`
+      ]);
+    } else if (intencao === 'MEDIDA_CHAPA') {
+      const base = await carregarBaseChapaCaixas();
+      let encontradas = identificarChapasNaPergunta(q, base, medidaMatch);
+
+      if (!encontradas.length && ctxRecente) {
+        const chapasCtx = ctxEnt.chapas_encontradas?.length
+          ? ctxEnt.chapas_encontradas
+          : [ctxEnt.chapa || ctxEnt.modelo].filter(Boolean);
+        if (chapasCtx.length) {
+          encontradas = base.chapasCatalogo.filter(c => bateValorChapa(c.chapa, chapasCtx));
+          if (encontradas.length) entidades.usou_contexto = true;
+        }
+      }
+
+      if (!encontradas.length) {
+        const codigoFallback = extrairCodigoChapa(normalizar(perguntaOriginal), medidaMatch);
+        respondida = 0;
+        podeEnsinarChapa = Boolean(codigoFallback);
+        chapaSugerida = codigoFallback;
+        resposta = codigoFallback
+          ? pick([
+            `Dei uma olhada aqui, mas ainda não tenho a medida da chapa **${codigoFallback}** cadastrada.`,
+            `Poxa, procurei a chapa **${codigoFallback}** no catálogo e na minha base, mas não achei a medida dela.`
+          ])
+          : pick([
+            `Não consegui pescar qual chapa você quer ver${chamarNome}. Tenta mandar assim: *"Qual a medida da chapa C1?"* ou *"Quanto mede a N45 CONJUGADA?"*.`,
+            `Me diz o nome ou código da chapa certinho — por exemplo: *"Qual a medida da chapa BOLO?"* — que eu puxo na hora.`
+          ]);
+      } else if (encontradas.length === 1) {
+        const c = encontradas[0];
+        const est = resumirEstoqueDaChapa(c.chapa, c.medidasLista, base.estoqueChapas);
+        const semMedida = c.medidaTexto === 'A confirmar';
+
+        chapaSugerida = c.chapa;
+        entidades.chapa = c.chapa;
+        if (!semMedida) entidades.medida = c.medidaTexto;
+
+        resposta = semMedida
+          ? pick([
+            `A chapa **${c.chapa}** ainda tá com a medida como **A confirmar** aqui no cadastro.`,
+            `Olhei aqui e a medida da chapa **${c.chapa}** ainda não foi fechada (**A confirmar**).`
+          ])
+          : pick([
+            `A chapa **${c.chapa}** mede **${c.medidaTexto} mm**.`,
+            `Aqui no cadastro, a medida da **${c.chapa}** é **${c.medidaTexto} mm**.`,
+            `A **${c.chapa}** trabalha com a medida **${c.medidaTexto} mm**.`
+          ]);
+
+        if (est) {
+          const chapasTxt = est.totalQtdChapas !== null
+            ? ` (somando **${est.totalQtdChapas.toLocaleString('pt-BR')} chapas**)`
+            : '';
+          resposta += pick([
+            ` No momento temos **${fmtQtd(est.totalPallets, 'pallet')} pallet(s)** em estoque${chapasTxt}.`,
+            ` Pra você ter ideia, hoje estamos com **${fmtQtd(est.totalPallets, 'pallet')} pallet(s)** dela${chapasTxt}.`
+          ]);
+        }
+
+        const linhasRel = [[
+          c.chapa,
+          semMedida ? 'A confirmar' : `${c.medidaTexto} mm`,
+          c.materiais.length ? c.materiais.join(', ') : '-',
+          est ? `${fmtQtd(est.totalPallets, 'pallet')} pallet` : '-',
+          est && est.totalQtdChapas !== null ? est.totalQtdChapas.toLocaleString('pt-BR') : '-'
+        ]];
+
+        tabela = {
+          colunas: ['Chapa', 'Medida (mm)', 'Saldo', 'Chapas'],
+          linhas: [[
+            c.chapa,
+            semMedida ? 'A confirmar' : `${c.medidaTexto} mm`,
+            est ? `${fmtQtd(est.totalPallets, 'pallet')} pallet` : '-',
+            est && est.totalQtdChapas !== null ? est.totalQtdChapas.toLocaleString('pt-BR') : '-'
+          ]]
+        };
+
+        relatorio = {
+          titulo: `Medida da Chapa ${c.chapa}`,
+          subtitulo: `Consulta: "${perguntaOriginal}"`,
+          resumo: limparMarkdown(resposta),
+          colunas: ['Chapa', 'Medida (mm)', 'Material', 'Saldo (Pallet)', 'QTD Chapas'],
+          linhas: linhasRel
+        };
+      } else {
+        entidades.chapa = encontradas[0]?.chapa || null;
+        entidades.chapas_encontradas = encontradas.map(c => c.chapa).slice(0, 5);
+
+        resposta = pick([
+          `Achei **${encontradas.length} chapas** com esse perfil — deixei as medidas organizadas aqui embaixo:`,
+          `Separei **${encontradas.length} chapas** parecidas com o que você pediu e as medidas de cada uma:`
+        ]);
+        const linhas = encontradas.map(c => {
+          const est = resumirEstoqueDaChapa(c.chapa, c.medidasLista, base.estoqueChapas);
+          return [
+            c.chapa,
+            c.medidaTexto === 'A confirmar' ? 'A confirmar' : `${c.medidaTexto} mm`,
+            c.materiais.length ? c.materiais.join(', ') : '-',
+            est ? `${fmtQtd(est.totalPallets, 'pallet')} pallet` : '-',
+            est && est.totalQtdChapas !== null ? est.totalQtdChapas.toLocaleString('pt-BR') : '-'
+          ];
+        });
+
+        tabela = {
+          colunas: ['Chapa', 'Medida (mm)', 'Saldo', 'Chapas'],
+          linhas: linhas.slice(0, 20).map(l => [l[0], l[1], l[3], l[4]])
+        };
+
+        relatorio = {
+          titulo: 'Medidas de Chapas',
+          subtitulo: `Consulta: "${perguntaOriginal}"`,
+          resumo: limparMarkdown(resposta),
+          colunas: ['Chapa', 'Medida (mm)', 'Material', 'Saldo (Pallet)', 'QTD Chapas'],
+          linhas
+        };
+      }
+    } else if (intencao === 'CAIXA_CHAPAS' || intencao === 'QUANTAS_CHAPAS_CAIXA') {
+      const base = await carregarBaseChapaCaixas();
+      const qOriginalNorm = normBusca(perguntaBaseBusca);
+
+      // 1) Busca exata no Stockly com a pergunta ORIGINAL (sem sinônimos interferirem)
+      let { modelosEncontrados, vinculos } = buscarChapasParaCaixa(qOriginalNorm, base);
+      let itensEcoflow = [];
+
+      // 2) Se não achou no Stockly, procura primeiro na tabela itens_catalogo do Ecoflow
+      if (!vinculos.length) {
+        const fallbackEco = await buscarModeloNoCatalogoEcoflow(perguntaBaseBusca, qOriginalNorm, base);
+        itensEcoflow = fallbackEco.itensEcoflow;
+        if (fallbackEco.vinculosRelacionados.length) {
+          vinculos = fallbackEco.vinculosRelacionados;
+          modelosEncontrados = Array.from(new Set(vinculos.map(v => v.modeloBase)));
+        }
+      }
+
+      // 3) Só tenta com sinônimos (q) se não achou nem no Stockly nem no Ecoflow,
+      //    e desde que o sinônimo não tenha alterado códigos numéricos (ex.: a1 -> m)
+      if (!vinculos.length && !itensEcoflow.length && normBusca(q) !== qOriginalNorm) {
+        const codOrig = extrairCodigosNumericos(qOriginalNorm).sort().join('|');
+        const codSin = extrairCodigosNumericos(q).sort().join('|');
+        if (codOrig === codSin) {
+          const resSin = buscarChapasParaCaixa(q, base);
+          modelosEncontrados = resSin.modelosEncontrados;
+          vinculos = resSin.vinculos;
+        }
+      }
+
+      // 4) Se for pergunta de continuação (ex.: "e quantas chapas usa?"), herda a última caixa consultada
+      if (!vinculos.length && !itensEcoflow.length && ctxEnt.caixa) {
+        const resCtx = buscarChapasParaCaixa(normBusca(ctxEnt.caixa), base);
+        if (resCtx.vinculos.length) {
+          modelosEncontrados = resCtx.modelosEncontrados;
+          vinculos = resCtx.vinculos;
+          entidades.usou_contexto = true;
+        }
+      }
+
+      if (!vinculos.length && itensEcoflow.length) {
+        const principal = itensEcoflow[0].nome;
+        caixaSugerida = principal;
+        respondida = 0;
+        podeEnsinarChapa = true;
+
+        resposta = itensEcoflow.length === 1
+          ? pick([
+            `Encontrei o modelo **${principal}** no catálogo do Ecoflow, mas ele ainda não tem nenhuma chapa vinculada aqui no Stockly. Clica no botão abaixo ou no **?** pra me ensinar qual chapa faz ele!`,
+            `Achei **${principal}** lá no catálogo do Ecoflow, só que ainda não tenho registrado qual chapa roda esse modelo aqui. Me ensina no botão abaixo ou no **?** que eu já deixo salvo!`
+          ])
+          : pick([
+            `Não achei esse modelo vinculado em chapas aqui no Stockly, mas encontrei **${itensEcoflow.length} modelo(s)** parecido(s) no catálogo do Ecoflow. Clica no **?** ou no botão abaixo pra vincular a chapa certa:`,
+            `Procurei no catálogo do Ecoflow e encontrei **${itensEcoflow.length} item(ns)** compatível(is), ainda sem chapa vinculada no Stockly:`
+          ]);
+
+        tabela = {
+          colunas: ['ID Ecoflow', 'Modelo no Catálogo (Ecoflow)'],
+          linhas: itensEcoflow.slice(0, 10).map(it => [String(it.id), it.nome])
+        };
+      } else if (!vinculos.length) {
+        const nomeCaixa = extrairNomeCaixaFallback(perguntaOriginal);
+        respondida = 0;
+        podeEnsinarChapa = true;
+        resposta = nomeCaixa
+          ? pick([
+            `Ainda não tenho registrado qual chapa faz a **${nomeCaixa}** (procurei no Stockly e no catálogo do Ecoflow). Se você souber, clica no botão abaixo pra me ensinar que já deixo salvo pra toda a equipe!`,
+            `Procurei a caixa **${nomeCaixa}** no Stockly e no Ecoflow e não encontrei vínculo com nenhuma chapa. Quer me ensinar rapidinho no botão aqui embaixo?`
+          ])
+          : pick([
+            `Não consegui identificar o modelo da caixa na sua pergunta${chamarNome}. Tenta mandar algo como *"Qual chapa faz a caixa MALETA GG?"* ou *"Quantas chapas faz a CX RETANGULAR M?"*.`,
+            `Faltou eu reconhecer o nome da caixa — pode mandar o modelo certinho (ex.: *"Qual chapa faz a CX OTV N40?"*)?`
+          ]);
+      } else {
+        const tituloModelo = modelosEncontrados.length === 1
+          ? modelosEncontrados[0]
+          : modelosEncontrados.slice(0, 3).join(', ') + (modelosEncontrados.length > 3 ? '…' : '');
+        caixaSugerida = modelosEncontrados[0] || '';
+        if (!chapaSugerida && vinculos[0]?.chapa) chapaSugerida = vinculos[0].chapa;
+
+        const ordenados = [...vinculos].sort((a, b) =>
+          a.modeloBase.localeCompare(b.modeloBase, 'pt-BR') ||
+          a.qtdPorCaixa - b.qtdPorCaixa ||
+          a.chapa.localeCompare(b.chapa, 'pt-BR')
+        );
+
+        entidades.caixa = modelosEncontrados[0] || null;
+        entidades.chapa = ordenados[0]?.chapa || null;
+        entidades.chapas_encontradas = Array.from(new Set(ordenados.map(v => v.chapa))).slice(0, 5);
+
+        const qtdsDistintas = Array.from(new Set(ordenados.map(v => v.qtdPorCaixa)));
+
+        if (intencao === 'QUANTAS_CHAPAS_CAIXA') {
+          if (modelosEncontrados.length === 1) {
+            if (qtdsDistintas.length === 1) {
+              const qUn = qtdsDistintas[0];
+              const chapasLista = ordenados.map(v => `**${v.chapa}**`).join(', ');
+              resposta = qUn === 2
+                ? pick([
+                  `Pra fazer a **${tituloModelo}**, vão **2 chapas por unidade (2x)** — usando ${chapasLista}.`,
+                  `Esse modelo (**${tituloModelo}**) consome **2 chapas por caixa (2x)**! As chapas compatíveis são: ${chapasLista}.`,
+                  `A **${tituloModelo}** entra na regra **2x**: são **2 chapas** pra cada caixa (compatível com ${chapasLista}).`
+                ])
+                : pick([
+                  `A **${tituloModelo}** usa só **1 chapa por unidade** — dá pra fazer com ${chapasLista}.`,
+                  `Pra produzir a **${tituloModelo}**, vai **1 chapa por caixa** (compatível com ${chapasLista}).`,
+                  `É **1 chapa** por unidade na **${tituloModelo}**! Você pode rodar em ${chapasLista}.`
+                ]);
+            } else {
+              const com1 = ordenados.filter(v => v.qtdPorCaixa === 1).map(v => `**${v.chapa}**`);
+              const com2 = ordenados.filter(v => v.qtdPorCaixa === 2).map(v => `**${v.chapa}**`);
+              resposta = pick([
+                `Na **${tituloModelo}**, depende da chapa que você escolher: com ${com1.join(', ')} vai **1 chapa**, já com ${com2.join(', ')} vão **2 chapas (2x)** por caixa.`,
+                `A **${tituloModelo}** varia conforme a chapa! Com ${com1.join(', ')} você faz com **1 chapa**, mas se rodar em ${com2.join(', ')}, precisa de **2 chapas (2x)** por unidade.`
+              ]);
+            }
+          } else {
+            resposta = pick([
+              `Achei **${ordenados.length} opções** para **${tituloModelo}** — dá uma olhada na quantidade de chapas por unidade de cada uma:`,
+              `Separei as **${ordenados.length} combinações** encontradas para **${tituloModelo}** com o consumo de chapas:`
+            ]);
+          }
+        } else {
+          const qtd2x = ordenados.filter(v => v.qtdPorCaixa === 2).length;
+          const chapasLista = ordenados
+            .map(v => `**${v.chapa}**${v.qtdPorCaixa === 2 ? ' *(2 chapas)*' : ''}`)
+            .join(', ');
+
+          if (modelosEncontrados.length === 1) {
+            resposta = ordenados.length === 1
+              ? pick([
+                `A **${tituloModelo}** é feita na chapa ${chapasLista}.`,
+                `Pra rodar a **${tituloModelo}**, a chapa certa é a ${chapasLista}.`
+              ])
+              : pick([
+                `Você consegue fazer a **${tituloModelo}** com **${ordenados.length} opções de chapa**: ${chapasLista}.`,
+                `Pra produzir a **${tituloModelo}**, temos **${ordenados.length} chapas compatíveis**: ${chapasLista}.`,
+                `A **${tituloModelo}** roda bem em **${ordenados.length} chapas**: ${chapasLista}.`
+              ]);
+            if (qtd2x > 0) {
+              resposta += pick([
+                ` Só fica de olho nos casos marcados com **2 chapas (2x)**, porque consomem o dobro de chapas por caixa.`,
+                ` Lembrando que onde aparece **2 chapas (2x)** são necessárias duas chapas pra montar cada unidade.`
+              ]);
+            }
+          } else {
+            resposta = pick([
+              `Encontrei **${ordenados.length} vínculos** de chapa para **${tituloModelo}** — olha o resumo:`,
+              `Aqui estão as **${ordenados.length} opções** de chapa que batem com **${tituloModelo}**:`
+            ]);
+          }
+        }
+
+        const linhasRel = ordenados.map(v => {
+          const est = resumirEstoqueDaChapa(v.chapa, v.medidasLista, base.estoqueChapas);
+          let estoqueTxt = '-';
+          let prodTxt = '-';
+          if (est) {
+            if (est.totalQtdChapas !== null) {
+              const caixasPossiveis = Math.floor(est.totalQtdChapas / v.qtdPorCaixa);
+              estoqueTxt = `${est.totalQtdChapas.toLocaleString('pt-BR')} chapas (${fmtQtd(est.totalPallets, 'pallet')} pl)`;
+              prodTxt = `~${caixasPossiveis.toLocaleString('pt-BR')} cx`;
+            } else {
+              estoqueTxt = `${fmtQtd(est.totalPallets, 'pallet')} pallet`;
+            }
+          }
+          return [
+            v.modeloBase,
+            v.chapa,
+            v.medidaTexto === 'A confirmar' || v.medidaTexto === '-' ? v.medidaTexto : `${v.medidaTexto} mm`,
+            v.rotuloQtd,
+            estoqueTxt,
+            prodTxt
+          ];
+        });
+
+        const mostrarColModelo = modelosEncontrados.length > 1;
+        tabela = {
+          colunas: mostrarColModelo
+            ? ['Caixa', 'Chapa', 'Medida', 'Qtd/Caixa']
+            : ['Chapa', 'Medida', 'Qtd/Caixa', 'Estoque / Prod.'],
+          linhas: linhasRel.slice(0, 20).map(l => mostrarColModelo
+            ? [l[0], l[1], l[2], l[3]]
+            : [l[1], l[2], l[3], l[5] !== '-' ? `${l[4]} -> ${l[5]}` : l[4]]
+          )
+        };
+
+        relatorio = {
+          titulo: intencao === 'QUANTAS_CHAPAS_CAIXA'
+            ? `Chapas por Unidade - ${tituloModelo}`
+            : `Chapas Compatíveis - ${tituloModelo}`,
+          subtitulo: `Consulta: "${perguntaOriginal}"`,
+          resumo: limparMarkdown(resposta),
+          colunas: ['Modelo de Caixa', 'Chapa', 'Medida (mm)', 'Chapas por Caixa', 'Estoque Atual', 'Capacidade Estimada'],
+          linhas: linhasRel
+        };
+      }
+    } else if (intencao === 'CHAPA_CAIXAS') {
+      const base = await carregarBaseChapaCaixas();
+      let chapasEncontradas = identificarChapasNaPergunta(q, base, medidaMatch);
+
+      if (!chapasEncontradas.length && temReferenciaAnterior && (ctxEnt.chapa || ctxEnt.modelo)) {
+        chapasEncontradas = base.chapasCatalogo.filter(c =>
+          bateValorChapa(c.chapa, [ctxEnt.chapa || ctxEnt.modelo])
+        );
+        if (chapasEncontradas.length) entidades.usou_contexto = true;
+      }
+
       const chapaOrig = extrairCodigoChapa(normalizar(perguntaOriginal), extrairMedida(normalizar(perguntaOriginal)));
       const chapaExp = extrairCodigoChapa(q, medidaMatch);
-      const chapaExibicao = modExato || chapaOrig || chapaExp || '';
-      const chavesBusca = Array.from(
-        new Set(
-          modExato
-            ? [modExato, medidaMatch?.direta, medidaMatch?.invertida].filter(Boolean)
-            : [chapaOrig, chapaExp, medidaMatch?.direta, medidaMatch?.invertida].filter(Boolean)
-        )
-      );
+      const chapaExibicao = chapasEncontradas.length === 1
+        ? chapasEncontradas[0].chapa
+        : (modExato || chapaOrig || chapaExp || '');
+
+      const chavesBusca = chapasEncontradas.length
+        ? chapasEncontradas.map(c => c.chapaNorm)
+        : Array.from(
+          new Set(
+            modExato
+              ? [modExato, medidaMatch?.direta, medidaMatch?.invertida].filter(Boolean)
+              : [chapaOrig, chapaExp, medidaMatch?.direta, medidaMatch?.invertida].filter(Boolean)
+          )
+        );
 
       if (!chavesBusca.length) {
         respondida = 0;
         podeEnsinarChapa = true;
-        resposta = 'Não identifiquei o código ou nome da chapa na pergunta. Informe algo como *"Quais caixas se faz com a chapa C1?"* ou clique abaixo para ensinar.';
+        resposta = pick([
+          `Não consegui identificar qual chapa você mencionou${chamarNome}. Manda tipo *"Quais caixas a chapa C1 faz?"* ou clica abaixo pra me ensinar.`,
+          `Qual chapa você quer consultar? Pode mandar o código ou a medida (ex.: *"Quais caixas a N45 CONJUGADA faz?"*).`
+        ]);
       } else {
-        const caixasEncontradas = await buscarCaixasPorChapa(chavesBusca);
+        const caixasEncontradas = base.vinculos
+          .filter(v =>
+            bateValorChapa(v.chapa, chavesBusca) ||
+            bateValorChapa(v.chapaNorm, chavesBusca) ||
+            v.medidasLista.some(m => bateValorChapa(m, chavesBusca))
+          )
+          .sort((a, b) => a.modeloBase.localeCompare(b.modeloBase, 'pt-BR'));
 
         if (!caixasEncontradas.length) {
           respondida = 0;
           podeEnsinarChapa = true;
           chapaSugerida = chapaExibicao;
-          resposta = `Ainda não sei quais caixas são produzidas com a chapa **${chapaExibicao}** (não encontrei modelos cadastrados para essa chapa nem na base aprendida). Clique abaixo para ensinar essa informação ao Stockly.`;
+          resposta = pick([
+            `Ainda não tenho registrado quais caixas rodam na chapa **${chapaExibicao}**. Se quiser, clica aqui embaixo pra me ensinar agora mesmo!`,
+            `Procurei aqui mas não encontrei modelos vinculados à chapa **${chapaExibicao}**. Me ensina pelo botão abaixo que eu já guardo pra próxima.`
+          ]);
         } else {
           podeEnsinarChapa = true;
-          chapaSugerida = chapaExibicao;
-          resposta = `Com a chapa **${chapaExibicao}**, encontrei **${caixasEncontradas.length} modelo(s)** de caixa:`;
+          chapaSugerida = chapaExibicao || caixasEncontradas[0].chapa;
+          const total2x = caixasEncontradas.filter(c => c.qtdPorCaixa === 2).length;
+          const medidasUnicas = formatarListaMedidas(caixasEncontradas.flatMap(c => c.medidasLista));
 
-          const colunas = ['Chapa', 'Modelos da Chapa', 'Medida / Detalhe', 'Origem'];
-          const linhas = caixasEncontradas.map(c => [c.chapa, c.referencia, c.detalhe, c.origem]);
+          entidades.chapa = chapaSugerida;
+          if (medidasUnicas !== '-' && medidasUnicas !== 'A confirmar') {
+            entidades.medida = medidasUnicas;
+          }
+
+          const medLabel = medidasUnicas !== '-'
+            ? ` (${medidasUnicas === 'A confirmar' ? 'medida a confirmar' : medidasUnicas + ' mm'})`
+            : '';
+          const trecho2x = total2x ? `, sendo **${total2x}** com uso de **2 chapas (2x)**` : '';
+
+          resposta = pick([
+            `A chapa **${chapaSugerida}**${medLabel} faz **${caixasEncontradas.length} modelo(s)** de caixa${trecho2x}:`,
+            `Com a **${chapaSugerida}**${medLabel}, você consegue produzir **${caixasEncontradas.length} modelo(s)**${trecho2x}. Olha a lista:`,
+            `Separei os **${caixasEncontradas.length} modelo(s)** que rodam na chapa **${chapaSugerida}**${medLabel}${trecho2x}:`
+          ]);
+          if (caixasEncontradas.length > 20) {
+            resposta += ` Mostrei os 20 primeiros aqui pra não ficar gigante — se quiser a lista inteira, é só baixar em **Excel** ou **PDF** logo abaixo.`;
+          }
+
+          const colunas = ['Chapa', 'Medida (mm)', 'Modelo de Caixa', 'Chapas/Un.', 'Origem'];
+          const linhas = caixasEncontradas.map(c => [
+            c.chapa,
+            c.medidaTexto === 'A confirmar' || c.medidaTexto === '-' ? c.medidaTexto : `${c.medidaTexto} mm`,
+            c.modeloBase,
+            c.rotuloQtd,
+            c.origem
+          ]);
 
           tabela = {
-            colunas: ['Chapa', 'Modelos da Chapa', 'Origem'],
-            linhas: caixasEncontradas.slice(0, 20).map(c => [c.chapa, c.referencia, c.origem])
+            colunas: ['Chapa', 'Modelo de Caixa', 'Qtd/Caixa'],
+            linhas: caixasEncontradas.slice(0, 20).map(c => [c.chapa, c.modeloBase, c.rotuloQtd])
           };
 
           relatorio = {
-            titulo: `Caixas Produzidas com a Chapa ${chapaExibicao}`,
+            titulo: `Caixas Produzidas com a Chapa ${chapaSugerida}`,
             subtitulo: `Consulta: "${perguntaOriginal}"`,
             resumo: limparMarkdown(resposta),
             colunas,
@@ -821,14 +2292,20 @@ router.post('/chat', async (req, res) => {
       if (fornecedorMatch && stats.length) {
         const st = stats[0];
         if (st.total_pedidos_analisados > 0) {
-          resposta = `Padrão aprendido para **${st.nome}** (${st.total_pedidos_analisados} pedidos analisados): prazo médio real de **${st.prazo_real_medio_dias || '-'} dias**, taxa de entrega completa de **${st.taxa_entrega_completa_pct}%** e índice de atraso de **${st.taxa_atraso_pct}%**.`;
+          resposta = pick([
+            `Pelos últimos **${st.total_pedidos_analisados} pedidos** da **${st.nome}**, o prazo médio real tem sido de **${st.prazo_real_medio_dias || '-'} dias**, com **${st.taxa_entrega_completa_pct}%** de entregas completas e **${st.taxa_atraso_pct}%** de atraso.`,
+            `Aqui tá o histórico que aprendi da **${st.nome}** (${st.total_pedidos_analisados} pedidos): entrega média em **${st.prazo_real_medio_dias || '-'} dias**, completude de **${st.taxa_entrega_completa_pct}%** e índice de atraso em **${st.taxa_atraso_pct}%**.`
+          ]);
         } else {
-          resposta = `Ainda não há pedidos concluídos suficientes da **${st.nome}** para calcular o prazo real. Conforme registrar pedidos e recebimentos, clique em **Recalcular Padrões**.`;
+          resposta = `Ainda tenho poucos pedidos concluídos da **${st.nome}** pra cravar o prazo real dela. Assim que forem entrando mais recebimentos, clica no ícone de cérebro ali em cima pra eu recalcular!`;
         }
       } else if (stats.length) {
-        resposta = `Resumo dos padrões globais aprendidos de **${stats.length} fornecedores**:`;
+        resposta = pick([
+          `Puxei o desempenho geral dos **${stats.length} fornecedores** com base no histórico aprendido:`,
+          `Aqui tá um panorama dos prazos e entregas dos **${stats.length} fornecedores**:`
+        ]);
       } else {
-        resposta = 'Os padrões ainda não foram processados. Clique no ícone de cérebro no topo do painel para rodar o aprendizado em Python.';
+        resposta = 'Ainda não rodei o cálculo de padrões por aqui. Clica no ícone de cérebro no topo do painel que eu analiso tudo em segundos!';
       }
 
       if (stats.length) {
@@ -854,8 +2331,8 @@ router.post('/chat', async (req, res) => {
       const params = [];
       if (fornecedorMatch) { where.push('p.fornecedor_id = ?'); params.push(fornecedorMatch.id); }
       if (medidaMatch) {
-        where.push('(i.medida = ? OR i.medida = ?)');
-        params.push(medidaMatch.direta, medidaMatch.invertida);
+        where.push("(LOWER(REPLACE(REPLACE(COALESCE(i.medida, ''), '×', 'x'), ' ', '')) = ? OR LOWER(REPLACE(REPLACE(COALESCE(i.medida, ''), '×', 'x'), ' ', '')) = ?)");
+        params.push(normChapa(medidaMatch.direta), normChapa(medidaMatch.invertida));
       }
       if (modeloMatch) { where.push('i.modelo = ?'); params.push(modeloMatch); }
       if (materialMatch) { where.push('i.material = ?'); params.push(materialMatch); }
@@ -877,7 +2354,12 @@ router.post('/chat', async (req, res) => {
 
       if (rows.length) {
         const totalFaltante = rows.reduce((s, r) => s + Math.max(0, Number(r.qtd_pedida) - Number(r.qtd_recebida)), 0);
-        resposta = `Encontrei **${rows.length} item(ns)** em pedidos abertos${fornecedorMatch ? ` na **${fornecedorMatch.nome}**` : ''} (saldo pendente total: **${totalFaltante.toLocaleString('pt-BR')}**):`;
+        const deForn = fornecedorMatch ? ` na **${fornecedorMatch.nome}**` : '';
+        resposta = pick([
+          `Temos **${rows.length} item(ns)** em aberto${deForn}, somando **${totalFaltante.toLocaleString('pt-BR')}** ainda pra chegar:`,
+          `Dei uma olhada em Compras e achei **${rows.length} item(ns)** a caminho${deForn} (faltam **${totalFaltante.toLocaleString('pt-BR')}** no total):`,
+          `Hoje constam **${rows.length} item(ns)** pendentes${deForn} — saldo a receber de **${totalFaltante.toLocaleString('pt-BR')}**:`
+        ]);
 
         tabela = {
           colunas: ['Pedido', 'Fornecedor', 'Item', 'Pendente', 'Prev.'],
@@ -911,7 +2393,10 @@ router.post('/chat', async (req, res) => {
           })
         };
       } else {
-        resposta = `Não há pedidos em aberto${fornecedorMatch ? ` para **${fornecedorMatch.nome}**` : ''} com esses filtros no momento.`;
+        resposta = pick([
+          `Tudo limpo por aqui — não há pedidos em aberto${fornecedorMatch ? ` com a **${fornecedorMatch.nome}**` : ''} para esse filtro.`,
+          `Não encontrei nenhum pedido pendente${fornecedorMatch ? ` na **${fornecedorMatch.nome}**` : ''} no momento.`
+        ]);
       }
     } else if (intencao === 'CONSULTA_FORNECEDORES') {
       const whereF = ['f.ativo = 1'];
@@ -931,9 +2416,12 @@ router.post('/chat', async (req, res) => {
       `, paramsF);
 
       if (!rows.length) {
-        resposta = `Não encontrei fornecedores ativos${categoriaMatch ? ` na categoria **${categoriaMatch.nome}**` : ''}.`;
+        resposta = `Não encontrei fornecedores ativos${categoriaMatch ? ` em **${categoriaMatch.nome}**` : ''} cadastrados.`;
       } else {
-        resposta = `Temos **${rows.length} fornecedor(es) ativo(s)** cadastrado(s)${categoriaMatch ? ` em **${categoriaMatch.nome}**` : ''}:`;
+        resposta = pick([
+          `Hoje trabalhamos com **${rows.length} fornecedor(es) ativo(s)**${categoriaMatch ? ` em **${categoriaMatch.nome}**` : ''}:`,
+          `Aqui tá a lista dos **${rows.length} fornecedor(es)** cadastrados${categoriaMatch ? ` para **${categoriaMatch.nome}**` : ''}:`
+        ]);
         tabela = {
           colunas: ['Fornecedor', 'Categoria', 'Prazo', 'Contato'],
           linhas: rows.slice(0, 20).map(r => [
@@ -969,10 +2457,13 @@ router.post('/chat', async (req, res) => {
       `);
 
       if (!rows.length) {
-        resposta = 'Não há categorias ativas cadastradas no momento.';
+        resposta = 'Ainda não há categorias ativas cadastradas no sistema.';
       } else {
         const totalInsumos = rows.reduce((s, r) => s + Number(r.total_insumos || 0), 0);
-        resposta = `Temos **${rows.length} categoria(s) ativa(s)** cadastrada(s), somando **${totalInsumos} insumo(s)** no catálogo:`;
+        resposta = pick([
+          `Estamos com **${rows.length} categoria(s) ativa(s)** hoje, reunindo **${totalInsumos} insumo(s)** no catálogo:`,
+          `No momento temos **${rows.length} categoria(s)** cadastradas (total de **${totalInsumos} insumo(s)**):`
+        ]);
         const colunas = ['Categoria', 'Un. Estoque', 'Un. Compra', 'Insumos'];
         const linhas = rows.map(r => [
           r.nome,
@@ -1008,11 +2499,14 @@ router.post('/chat', async (req, res) => {
       `, paramsI);
 
       if (!rows.length) {
-        resposta = `Não encontrei insumos ativos${categoriaMatch ? ` na categoria **${categoriaMatch.nome}**` : ''}.`;
+        resposta = `Não encontrei nenhum insumo ativo${categoriaMatch ? ` em **${categoriaMatch.nome}**` : ''}.`;
       } else {
-        resposta = `Temos **${rows.length} insumo(s) ativo(s)** cadastrado(s)${categoriaMatch ? ` em **${categoriaMatch.nome}**` : ''}.`;
+        resposta = pick([
+          `Temos **${rows.length} insumo(s) ativo(s)** no catálogo${categoriaMatch ? ` em **${categoriaMatch.nome}**` : ''}.`,
+          `Consultei o catálogo e constam **${rows.length} insumo(s)**${categoriaMatch ? ` na categoria **${categoriaMatch.nome}**` : ''}.`
+        ]);
         if (rows.length > 20) {
-          resposta += ` Exibindo os primeiros 20 no chat — exporte em **Excel** ou **PDF** abaixo para baixar o catálogo completo.`;
+          resposta += ` Deixei os 20 primeiros aqui — pra ver tudo, é só exportar em **Excel** ou **PDF** logo abaixo.`;
         }
         tabela = {
           colunas: ['Categoria', 'Medida', 'Modelo', 'Mat.'],
@@ -1048,8 +2542,8 @@ router.post('/chat', async (req, res) => {
       if (fornecedorMatch) { where.push('v.fornecedor_id = ?'); params.push(fornecedorMatch.id); }
       if (materialMatch) { where.push('v.material = ?'); params.push(materialMatch); }
       if (medidaMatch) {
-        where.push('(v.medida = ? OR v.medida = ?)');
-        params.push(medidaMatch.direta, medidaMatch.invertida);
+        where.push("(LOWER(REPLACE(REPLACE(COALESCE(v.medida, ''), '×', 'x'), ' ', '')) = ? OR LOWER(REPLACE(REPLACE(COALESCE(v.medida, ''), '×', 'x'), ' ', '')) = ?)");
+        params.push(normChapa(medidaMatch.direta), normChapa(medidaMatch.invertida));
       }
       if (modeloMatch) { where.push('v.modelo = ?'); params.push(modeloMatch); }
       if (categoriaMatch && !modeloMatch && !medidaMatch) {
@@ -1058,8 +2552,30 @@ router.post('/chat', async (req, res) => {
       }
 
       if (!where.length && !querEstoqueGeral) {
-        respondida = 0;
-        resposta = 'Não reconheci um fornecedor, medida, material ou modelo nessa pergunta. Você pode clicar em **Ensinar termo** abaixo ou pedir algo como *"Gerar Excel do estoque geral"*.';
+        const baseEco = await carregarBaseChapaCaixas();
+        const fallbackEco = await buscarModeloNoCatalogoEcoflow(perguntaOriginal, q, baseEco);
+
+        if (fallbackEco.itensEcoflow.length) {
+          const principal = fallbackEco.itensEcoflow[0].nome;
+          caixaSugerida = principal;
+          respondida = 0;
+          podeEnsinarChapa = true;
+          intencao = 'CAIXA_CHAPAS';
+          resposta = pick([
+            `Encontrei **${principal}** no catálogo do Ecoflow, mas ainda não há chapa vinculada a ele no Stockly. Clica no **?** ou no botão abaixo pra me ensinar qual chapa faz esse modelo!`,
+            `Achei **${principal}** em \`itens_catalogo\` do Ecoflow, só falta vincular a chapa aqui no Stockly. Quer me ensinar agora pelo botão abaixo?`
+          ]);
+          tabela = {
+            colunas: ['ID Ecoflow', 'Modelo no Catálogo (Ecoflow)'],
+            linhas: fallbackEco.itensEcoflow.slice(0, 10).map(it => [String(it.id), it.nome])
+          };
+        } else {
+          respondida = 0;
+          resposta = pick([
+            `Hmm, não peguei certinho o que você quis buscar${chamarNome}. Pode clicar em **Ensinar termo** abaixo se for um apelido da fábrica, ou tentar algo como *"Qual chapa faz a caixa MALETA GG?"*, *"Qual a medida da chapa C1?"* ou *"Estoque da Sapelba"*.`,
+            `Essa me pegou! Não reconheci nenhum insumo, medida ou fornecedor nessa frase. Você pode me ensinar esse termo clicando abaixo ou perguntar, por exemplo, *"Quais itens estão sem estoque?"*.`
+          ]);
+        }
       } else {
         const [rows] = await stocklyPool.query(`
           SELECT v.*, ap.chapas_por_pallet_medio, ap.consumo_diario_medio, ap.lote_padrao_compra
@@ -1071,12 +2587,30 @@ router.post('/chat', async (req, res) => {
         `, params);
 
         if (!rows.length) {
-          resposta = 'Não encontrei nenhum item no estoque com essa combinação de filtros.';
+          resposta = intencao === 'SEM_ESTOQUE'
+            ? pick([
+              `Boa notícia${chamarNome}: não temos nenhum item zerado para esse filtro!`,
+              `Tudo abastecido por aqui — nenhum item sem estoque encontrado.`
+            ])
+            : intencao === 'COMPRAR'
+              ? pick([
+                `Tudo tranquilo no estoque! Nenhum item abaixo do mínimo pra repor agora.`,
+                `Sem alertas de reposição no momento para esse filtro.`
+              ])
+              : pick([
+                `Não achei nenhum item no estoque batendo com essa combinação de filtros.`,
+                `Dei uma varrida no estoque e não encontrei registros com esses filtros.`
+              ]);
         } else {
           const totalSaldo = rows.reduce((s, r) => s + Number(r.saldo_atual || 0), 0);
           const unUnicas = new Set(rows.map(r => r.unidade_estoque));
           const unUnica = unUnicas.size === 1 ? rows[0].unidade_estoque : '';
-          const unLabel = unUnica ? `${unUnica}(s)` : 'unidade(s) de estoque';
+          const unLabel = unUnica ? `${unUnica}(s)` : 'unidade(s)';
+
+          const linhasComChapasReais = rows.filter(
+            r => r.categoria_slug === 'chapas' && r.qtd_chapas !== null && r.qtd_chapas !== undefined
+          );
+          const totalChapasReal = linhasComChapasReais.reduce((s, r) => s + Number(r.qtd_chapas || 0), 0);
 
           const totalChapasEst = rows.reduce((s, r) =>
             r.chapas_por_pallet_medio ? s + Number(r.saldo_atual || 0) * Number(r.chapas_por_pallet_medio) : s, 0
@@ -1091,31 +2625,67 @@ router.post('/chat', async (req, res) => {
             materialMatch
           ].filter(Boolean).join(' • ');
 
-          resposta = `Encontrei **${rows.length} registro(s)**${filtrosTxt ? ` para **${filtrosTxt}**` : ' no **Estoque Geral**'}, somando **${fmtQtd(totalSaldo, unUnica)} ${unLabel}**.`;
-          if (totalChapasEst > 0) {
-            resposta += ` Pela média aprendida de chapas/pallet, isso equivale a ~**${Math.round(totalChapasEst).toLocaleString('pt-BR')} chapas**.`;
+          if (intencao === 'SEM_ESTOQUE') {
+            resposta = pick([
+              `No momento temos **${rows.length} item(ns)** zerado(s)${filtrosTxt ? ` (${filtrosTxt})` : ''} precisando de atenção:`,
+              `Achei **${rows.length} item(ns) sem estoque** aqui${chamarNome} — dá uma olhada:`
+            ]);
+          } else if (intencao === 'COMPRAR') {
+            resposta = pick([
+              `Hoje existem **${rows.length} item(ns)** pedindo reposição (somando **${fmtQtd(totalSaldo, unUnica)} ${unLabel}** em saldo):`,
+              `Separei **${rows.length} alerta(s) de compra** que estão no mínimo ou zerados:`
+            ]);
+          } else {
+            resposta = pick([
+              `Dei uma checada${filtrosTxt ? ` em **${filtrosTxt}**` : ' no **Estoque Geral**'} e encontrei **${rows.length} registro(s)**, somando **${fmtQtd(totalSaldo, unUnica)} ${unLabel}**.`,
+              `Aqui tá o retrato${filtrosTxt ? ` de **${filtrosTxt}**` : ' do **Estoque Geral**'}: **${rows.length} item(ns)** com total de **${fmtQtd(totalSaldo, unUnica)} ${unLabel}**.`,
+              `Puxei **${rows.length} registro(s)**${filtrosTxt ? ` para **${filtrosTxt}**` : ' no geral'}, fechando **${fmtQtd(totalSaldo, unUnica)} ${unLabel}** no saldo.`
+            ]);
+          }
+
+          if (linhasComChapasReais.length > 0) {
+            resposta += pick([
+              ` Em unidades individuais, constam **${totalChapasReal.toLocaleString('pt-BR')} chapas** cadastradas.`,
+              ` Isso dá **${totalChapasReal.toLocaleString('pt-BR')} chapas** registradas no estoque.`
+            ]);
+          } else if (totalChapasEst > 0) {
+            resposta += ` Pela média aprendida de chapas/pallet, fica perto de ~**${Math.round(totalChapasEst).toLocaleString('pt-BR')} chapas**.`;
           }
           if (rows.length > 20) {
-            resposta += ` Exibindo os primeiros 20 no chat — exporte em **Excel** ou **PDF** abaixo para baixar a lista completa (${rows.length} itens).`;
+            resposta += ` Mostrei os 20 primeiros aqui pra facilitar — se quiser tudo completo (${rows.length} itens), baixa em **Excel** ou **PDF** logo abaixo.`;
           }
 
           const statusFmt = (st) => st === 'SEM_ESTOQUE' ? 'Sem Estoque' : (st === 'COMPRAR' ? 'Comprar' : 'OK');
+          const temChapasNaTabela = rows.some(r => r.categoria_slug === 'chapas');
 
-          tabela = {
-            colunas: ['Item / Medida', 'Fornecedor', 'Saldo', 'Status'],
-            linhas: rows.slice(0, 20).map(r => [
-              `${r.medida ? r.medida + ' ' : ''}${r.modelo}${r.material !== 'NA' ? ' (' + r.material + ')' : ''}`.trim(),
-              r.fornecedor,
-              `${fmtQtd(r.saldo_atual, r.unidade_estoque)} ${r.unidade_estoque}`,
-              statusFmt(r.estado_alerta)
-            ])
-          };
+          tabela = temChapasNaTabela
+            ? {
+              colunas: ['Item / Medida', 'Fornecedor', 'Saldo', 'Chapas', 'Status'],
+              linhas: rows.slice(0, 20).map(r => [
+                `${r.medida ? r.medida + ' ' : ''}${r.modelo}${r.material !== 'NA' ? ' (' + r.material + ')' : ''}`.trim(),
+                r.fornecedor,
+                `${fmtQtd(r.saldo_atual, r.unidade_estoque)} ${r.unidade_estoque}`,
+                r.categoria_slug === 'chapas' && r.qtd_chapas !== null && r.qtd_chapas !== undefined
+                  ? Number(r.qtd_chapas).toLocaleString('pt-BR')
+                  : '-',
+                statusFmt(r.estado_alerta)
+              ])
+            }
+            : {
+              colunas: ['Item / Medida', 'Fornecedor', 'Saldo', 'Status'],
+              linhas: rows.slice(0, 20).map(r => [
+                `${r.medida ? r.medida + ' ' : ''}${r.modelo}${r.material !== 'NA' ? ' (' + r.material + ')' : ''}`.trim(),
+                r.fornecedor,
+                `${fmtQtd(r.saldo_atual, r.unidade_estoque)} ${r.unidade_estoque}`,
+                statusFmt(r.estado_alerta)
+              ])
+            };
 
           relatorio = {
             titulo: filtrosTxt ? `Relatório de Estoque - ${filtrosTxt}` : 'Relatório Geral de Estoque',
             subtitulo: `Consulta: "${perguntaOriginal}"`,
             resumo: limparMarkdown(resposta),
-            colunas: ['Categoria', 'Material', 'Medida', 'Modelo', 'Fornecedor', 'Saldo Atual', 'Mínimo', 'Sug. Compra', 'Status'],
+            colunas: ['Categoria', 'Material', 'Medida', 'Modelo', 'Fornecedor', 'Saldo Atual', 'QTD Chapas', 'Mínimo', 'Sug. Compra', 'Status'],
             linhas: rows.map(r => [
               r.categoria,
               r.material === 'NA' ? '-' : r.material,
@@ -1123,6 +2693,9 @@ router.post('/chat', async (req, res) => {
               r.modelo,
               r.fornecedor,
               `${fmtQtd(r.saldo_atual, r.unidade_estoque)} ${r.unidade_estoque}`,
+              r.categoria_slug === 'chapas' && r.qtd_chapas !== null && r.qtd_chapas !== undefined
+                ? Number(r.qtd_chapas).toLocaleString('pt-BR')
+                : '-',
               `${fmtQtd(r.estoque_minimo, r.unidade_estoque)} ${r.unidade_estoque}`,
               r.qtd_sugerida_compra ? `${Number(r.qtd_sugerida_compra).toLocaleString('pt-BR')} ${r.unidade_compra}` : '-',
               statusFmt(r.estado_alerta)
@@ -1148,25 +2721,44 @@ router.post('/chat', async (req, res) => {
       resposta += ` Colunas removidas: **${colunasRemovidas.join(', ')}**.`;
     }
 
-    await stocklyPool.query(
-      `INSERT INTO assistente_chat_logs
-        (usuario_id, usuario_nome, pergunta, intencao, entidades_json, respondida,
-         resposta_texto, resposta_tabela_json, resposta_acoes_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        req.user.id,
-        req.user.nome,
-        perguntaOriginal,
-        intencao,
-        JSON.stringify(entidades),
-        respondida,
-        resposta,
-        tabela ? JSON.stringify(tabela) : null,
-        acoes.length ? JSON.stringify(acoes) : null
-      ]
-    ).catch(e => console.warn('Aviso log chat:', e.message));
+    if (!entidades.chapa) entidades.chapa = chapaSugerida || entidades.modelo || null;
+    if (!entidades.caixa && caixaSugerida) entidades.caixa = caixaSugerida;
+
+    let chatLogId = null;
+    try {
+      const [logRes] = await stocklyPool.query(
+        `INSERT INTO assistente_chat_logs
+          (usuario_id, usuario_nome, pergunta, intencao, entidades_json, respondida,
+           resposta_texto, resposta_tabela_json, resposta_acoes_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          req.user.id,
+          req.user.nome,
+          perguntaOriginal,
+          intencao,
+          JSON.stringify(entidades),
+          respondida,
+          resposta,
+          tabela ? JSON.stringify(tabela) : null,
+          acoes.length ? JSON.stringify(acoes) : null
+        ]
+      );
+      chatLogId = logRes?.insertId || null;
+    } catch (e) {
+      console.warn('Aviso log chat:', e.message);
+    }
+
+    const tipoCorrecaoSugerido =
+      intencao === 'MEDIDA_CHAPA'
+        ? 'MEDIDA_CHAPA'
+        : (['CAIXA_CHAPAS', 'QUANTAS_CHAPAS_CAIXA', 'CHAPA_CAIXAS'].includes(intencao)
+          ? 'CHAPA_CAIXAS'
+          : (respondida === 0 && !podeEnsinarChapa ? 'SINONIMO' : 'RESPOSTA_DIRETA'));
+
+    agendarTreinoLeila('chat', 4000);
 
     res.json({
+      chat_log_id: chatLogId,
       intencao,
       entidades,
       resposta,
@@ -1178,7 +2770,14 @@ router.post('/chat', async (req, res) => {
       pode_ensinar_chapa: podeEnsinarChapa,
       chapa_sugerida: chapaSugerida,
       encontrou_chapa: respondida === 1,
-      pergunta_original: perguntaOriginal
+      pergunta_original: perguntaOriginal,
+      contexto_ensino: {
+        tipo_sugerido: tipoCorrecaoSugerido,
+        chapa: chapaSugerida || entidades.modelo || '',
+        caixa: caixaSugerida || extrairNomeCaixaFallback(perguntaOriginal) || '',
+        medida: entidades.medida || '',
+        aprendizado_id: aprendizadoUsado?.id || null
+      }
     });
   } catch (err) {
     console.error('Erro no chat do assistente:', err);
@@ -1422,34 +3021,19 @@ router.post('/relatorio', async (req, res) => {
   }
 });
 
-// ==================== 7. DISPARAR APRENDIZADO EM PYTHON ====================
+// ==================== 7. DISPARAR APRENDIZADO EM PYTHON (MANUAL / STATUS) ====================
+router.get('/treinar/status', (req, res) => {
+  res.json(getStatusTreino());
+});
+
 router.post('/treinar', async (req, res) => {
-  const pythonBin = process.env.PYTHON_BIN || (process.platform === 'win32' ? 'python' : 'python3');
-  const scriptPath = path.resolve(__dirname, '../../ml/aprender_padroes.py');
-
-  const proc = spawn(pythonBin, [scriptPath], { windowsHide: true });
-  let stdout = '';
-  let stderr = '';
-
-  proc.stdout.on('data', chunk => { stdout += chunk.toString(); });
-  proc.stderr.on('data', chunk => { stderr += chunk.toString(); });
-
-  proc.on('error', err => {
-    console.error('Erro ao iniciar Python:', err.message);
-    res.status(500).json({ error: `Python não encontrado (${pythonBin}).` });
-  });
-
-  proc.on('close', code => {
-    if (code !== 0) {
-      console.error('Erro script Python:', stderr);
-      return res.status(500).json({ error: 'Falha ao executar aprendizado em Python.' });
-    }
-    try {
-      res.json(JSON.parse(stdout.trim()));
-    } catch {
-      res.json({ ok: true, raw: stdout.trim() });
-    }
-  });
+  try {
+    const resultado = await executarTreinoAgora('manual');
+    res.json(resultado);
+  } catch (err) {
+    console.error('Erro script Python:', err.message);
+    res.status(500).json({ error: 'Falha ao executar aprendizado em Python.' });
+  }
 });
 
 module.exports = router;

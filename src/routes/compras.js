@@ -1,6 +1,7 @@
 const express = require('express');
 const { stocklyPool } = require('../config/db');
 const nodemailer = require('nodemailer');
+const { agendarTreinoLeila } = require('../services/leilaTrainer');
 
 const router = express.Router();
 
@@ -85,6 +86,7 @@ router.post('/', async (req, res) => {
     }
 
     await conn.commit();
+    agendarTreinoLeila('novo_pedido', 3000);
     res.status(201).json({ id: pedidoId, codigo_pedido: codigo });
   } catch (err) {
     await conn.rollback();
@@ -139,6 +141,7 @@ router.patch('/:id/cancelar', async (req, res) => {
     );
 
     await conn.commit();
+    agendarTreinoLeila('cancelar_pedido', 3000);
     res.json({ message: 'Pedido cancelado com sucesso.' });
   } catch (err) {
     await conn.rollback();
@@ -170,6 +173,7 @@ router.delete('/:id', async (req, res) => {
     await conn.query('DELETE FROM pedidos_compra WHERE id = ?', [id]);
 
     await conn.commit();
+    agendarTreinoLeila('excluir_pedido', 3000);
     res.json({ message: `Pedido ${pedido.codigo_pedido || '#' + pedido.id} excluído permanentemente.` });
   } catch (err) {
     await conn.rollback();
@@ -194,7 +198,7 @@ router.post('/itens/:itemId/recebimentos', async (req, res) => {
     await conn.beginTransaction();
 
     const [[item]] = await conn.query(`
-      SELECT pi.*, p.fornecedor_id, p.status AS status_pedido, c.unidade_estoque
+      SELECT pi.*, p.fornecedor_id, p.status AS status_pedido, c.unidade_estoque, c.slug AS categoria_slug
       FROM pedido_itens pi
       JOIN pedidos_compra p ON p.id = pi.pedido_id
       JOIN categorias_insumo c ON c.id = p.categoria_id
@@ -253,7 +257,12 @@ router.post('/itens/:itemId/recebimentos', async (req, res) => {
       [novaQtdRecebida, novoStatusItem, itemId]
     );
 
-    if (entradaManual && entradaManual > 0) {
+   const isChapa = item.categoria_slug === 'chapas';
+    const entradaChapas = isChapa && qtdEntregueNum > 0 ? Math.round(qtdEntregueNum) : 0;
+    const temEntradaSaldo = Boolean(entradaManual && entradaManual > 0);
+    const temEntradaChapas = entradaChapas > 0;
+
+    if (temEntradaSaldo || temEntradaChapas) {
       let [[saldoRow]] = await conn.query(
         'SELECT * FROM estoque_saldos WHERE insumo_id = ? AND fornecedor_id = ? FOR UPDATE',
         [item.insumo_id, item.fornecedor_id]
@@ -261,30 +270,48 @@ router.post('/itens/:itemId/recebimentos', async (req, res) => {
 
       if (!saldoRow) {
         const [insSaldo] = await conn.query(
-          'INSERT INTO estoque_saldos (insumo_id, fornecedor_id, saldo_atual, estoque_minimo, atualizado_por) VALUES (?, ?, 0, 1, ?)',
+          'INSERT INTO estoque_saldos (insumo_id, fornecedor_id, saldo_atual, qtd_chapas, estoque_minimo, atualizado_por) VALUES (?, ?, 0, NULL, 1, ?)',
           [item.insumo_id, item.fornecedor_id, req.user.id]
         );
-        saldoRow = { id: insSaldo.insertId, saldo_atual: 0 };
+        saldoRow = { id: insSaldo.insertId, saldo_atual: 0, qtd_chapas: null };
       }
 
       const saldoAnterior = Number(saldoRow.saldo_atual);
-      const saldoPosterior = Number((saldoAnterior + entradaManual).toFixed(2));
+      const saldoPosterior = temEntradaSaldo
+        ? Number((saldoAnterior + entradaManual).toFixed(2))
+        : saldoAnterior;
+
+      const chapasAnterior = saldoRow.qtd_chapas !== null && saldoRow.qtd_chapas !== undefined
+        ? Number(saldoRow.qtd_chapas)
+        : 0;
+      const chapasPosterior = temEntradaChapas
+        ? chapasAnterior + entradaChapas
+        : saldoRow.qtd_chapas;
 
       await conn.query(
-        'UPDATE estoque_saldos SET saldo_atual = ?, atualizado_por = ? WHERE id = ?',
-        [saldoPosterior, req.user.id, saldoRow.id]
+        'UPDATE estoque_saldos SET saldo_atual = ?, qtd_chapas = ?, atualizado_por = ? WHERE id = ?',
+        [saldoPosterior, chapasPosterior, req.user.id, saldoRow.id]
       );
 
-      await conn.query(
-        `INSERT INTO movimentacoes_estoque
-          (estoque_saldo_id, tipo, saldo_anterior, quantidade_delta, saldo_posterior, recebimento_id, motivo, usuario_id, usuario_nome)
-         VALUES (?, 'ENTRADA_COMPRA', ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          saldoRow.id, saldoAnterior, entradaManual, saldoPosterior, recRes.insertId,
-          `Recebimento pedido #${item.pedido_id}${nota_fiscal ? ' - NF ' + nota_fiscal : ''}`,
-          req.user.id, req.user.nome
-        ]
-      );
+      if (temEntradaSaldo) {
+        const motivoParts = [
+          `Recebimento pedido #${item.pedido_id}`,
+          nota_fiscal ? `NF ${nota_fiscal}` : null,
+          temEntradaChapas ? `+${entradaChapas} chapas` : null,
+          observacao && String(observacao).trim() ? String(observacao).trim() : null
+        ].filter(Boolean);
+
+        await conn.query(
+          `INSERT INTO movimentacoes_estoque
+            (estoque_saldo_id, tipo, saldo_anterior, quantidade_delta, saldo_posterior, recebimento_id, motivo, usuario_id, usuario_nome)
+           VALUES (?, 'ENTRADA_COMPRA', ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            saldoRow.id, saldoAnterior, entradaManual, saldoPosterior, recRes.insertId,
+            motivoParts.join(' - '),
+            req.user.id, req.user.nome
+          ]
+        );
+      }
     }
 
     const [itensPedido] = await conn.query(
@@ -298,6 +325,7 @@ router.post('/itens/:itemId/recebimentos', async (req, res) => {
     await conn.query('UPDATE pedidos_compra SET status = ? WHERE id = ?', [statusPedido, item.pedido_id]);
 
     await conn.commit();
+    agendarTreinoLeila('recebimento', 2000);
     res.status(201).json({
       message: 'Recebimento registrado com sucesso.',
       status_item: novoStatusItem,

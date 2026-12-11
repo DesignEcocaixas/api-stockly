@@ -21,8 +21,57 @@ def norm_txt(s):
     return s.lower().strip()
 
 
+def norm_busca(s):
+    s = norm_txt(s).replace("×", "x")
+    s = re.sub(r"(\d),(\d)", r"\1.\2", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def norm_chapa(s):
-    return re.sub(r"\s+", " ", re.sub(r"\s*x\s*", "x", norm_txt(s))).strip()
+    return re.sub(r"\s+", " ", re.sub(r"\s*x\s*", "x", norm_busca(s))).strip()
+
+
+def norm_pergunta_key(s):
+    s = norm_busca(s)
+    s = re.sub(r"[?!.,;:()\[\]{}\"'`´~^]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def split_modelos(s):
+    """Divide modelos separados por vírgula/ponto-e-vírgula/quebra sem quebrar decimais (ex.: 1,5L)."""
+    return [
+        m.strip()
+        for m in re.split(r",\s+(?=\S)|,(?!\d)|[;\n]+", str(s or ""))
+        if m.strip()
+    ]
+
+
+def parse_info_modelo(modelo_raw, observacao=""):
+    raw = str(modelo_raw or "").strip()
+    obs = str(observacao or "").strip()
+    eh_2x = bool(
+        re.match(r"^2x\s+", raw, re.I)
+        or re.search(r"\(\s*2\s*chapas?\s*\)", raw, re.I)
+        or re.search(r"\b2\s*chapas?\b|\(\s*2x\s*\)", obs, re.I)
+    )
+    base = re.sub(r"^2x\s+", "", raw, flags=re.I)
+    base = re.sub(r"\s*\(\s*2\s*chapas?\s*\)\s*", " ", base, flags=re.I).strip()
+    return base, (2 if eh_2x else 1)
+
+
+def extrair_codigos_alfa(s):
+    return sorted(set(re.findall(r"[a-z]*\d+[a-z]*", norm_txt(s))))
+
+
+def parse_json_safe(val, fallback=None):
+    if val is None:
+        return fallback
+    if isinstance(val, (dict, list)):
+        return val
+    try:
+        return json.loads(val)
+    except Exception:
+        return fallback
 
 
 def connect_db(prefix=""):
@@ -38,41 +87,144 @@ def connect_db(prefix=""):
     )
 
 
-def obter_fator_demanda_ecoflow():
+def obter_dados_ecoflow():
+    """Busca fator de demanda (caderno_entregas) e catálogo de modelos (itens_catalogo) no Ecoflow."""
+    fator_demanda = 1.0
+    itens_catalogo = []
+
     try:
         eco = connect_db("ECOFLOW_")
         with eco.cursor() as cur:
-            cur.execute("""
-                SELECT
-                  COALESCE(SUM(CASE WHEN ce.data_criacao >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)
-                                    THEN cei.quantidade ELSE 0 END), 0) AS vol_30d,
-                  COALESCE(SUM(CASE WHEN ce.data_criacao >= DATE_SUB(CURDATE(), INTERVAL 60 DAY)
-                                     AND ce.data_criacao < DATE_SUB(CURDATE(), INTERVAL 30 DAY)
-                                    THEN cei.quantidade ELSE 0 END), 0) AS vol_ant
-                FROM caderno_entregas ce
-                JOIN caderno_entregas_itens cei ON ce.id = cei.caderno_id
-                WHERE ce.data_criacao >= DATE_SUB(CURDATE(), INTERVAL 60 DAY)
-            """)
-            row = cur.fetchone() or {}
+            try:
+                cur.execute("""
+                    SELECT
+                      COALESCE(SUM(CASE WHEN ce.data_criacao >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)
+                                        THEN cei.quantidade ELSE 0 END), 0) AS vol_30d,
+                      COALESCE(SUM(CASE WHEN ce.data_criacao >= DATE_SUB(CURDATE(), INTERVAL 60 DAY)
+                                         AND ce.data_criacao < DATE_SUB(CURDATE(), INTERVAL 30 DAY)
+                                        THEN cei.quantidade ELSE 0 END), 0) AS vol_ant
+                    FROM caderno_entregas ce
+                    JOIN caderno_entregas_itens cei ON ce.id = cei.caderno_id
+                    WHERE ce.data_criacao >= DATE_SUB(CURDATE(), INTERVAL 60 DAY)
+                """)
+                row = cur.fetchone() or {}
+                vol_30d = float(row.get("vol_30d") or 0)
+                vol_ant = float(row.get("vol_ant") or 0)
+                if vol_ant > 0:
+                    fator_demanda = max(0.85, min(1.40, vol_30d / vol_ant))
+            except Exception:
+                pass
+
+            try:
+                cur.execute("""
+                    SELECT nome
+                    FROM itens_catalogo
+                    WHERE nome IS NOT NULL AND TRIM(nome) <> ''
+                """)
+                itens_catalogo = [str(r["nome"]).strip() for r in cur.fetchall() if r.get("nome")]
+            except Exception:
+                pass
         eco.close()
-        vol_30d = float(row.get("vol_30d") or 0)
-        vol_ant = float(row.get("vol_ant") or 0)
-        if vol_ant > 0:
-            return max(0.85, min(1.40, vol_30d / vol_ant))
     except Exception:
         pass
-    return 1.0
+
+    return fator_demanda, itens_catalogo
 
 
-def sincronizar_chapa_caixas(cur):
-    sincronizados = 0
+def consolidar_aprendizado_modal(cur):
+    """
+    Lê aprovações e correções feitas pelo modal '?' da Leila:
+    - Marca logs antigos equivalentes como respondidos (evita reprocessamento como erro);
+    - Retorna vínculos removidos manualmente para não serem reinseridos na sincronização;
+    - Contabiliza aprovações e correções ativas.
+    """
+    removidos_manual = set()
+    resumo = {"aprovacoes_total": 0, "correcoes_ativas": 0, "logs_sincronizados": 0}
+
     try:
         cur.execute("""
-            SELECT modelo, medida, material, chapa_modelos
-            FROM insumos
+            SELECT id, pergunta_normalizada, status, tipo_correcao, dados_json, aprovacoes
+            FROM assistente_aprendizado
             WHERE ativo = 1
-              AND chapa_modelos IS NOT NULL
-              AND TRIM(chapa_modelos) <> ''
+        """)
+        regras = cur.fetchall()
+    except Exception:
+        return removidos_manual, resumo
+
+    perguntas_resolvidas = set()
+
+    for r in regras:
+        st = r.get("status")
+        if st == "APROVADA":
+            resumo["aprovacoes_total"] += int(r.get("aprovacoes") or 1)
+        elif st == "CORRIGIDA":
+            resumo["correcoes_ativas"] += 1
+
+        p_norm = str(r.get("pergunta_normalizada") or "").strip()
+        if p_norm and not p_norm.startswith("medida:"):
+            perguntas_resolvidas.add(p_norm)
+
+        if st == "CORRIGIDA" and r.get("tipo_correcao") == "CHAPA_CAIXAS":
+            dados = parse_json_safe(r.get("dados_json"), {}) or {}
+            if dados.get("acao") == "REMOVER" and dados.get("chapa"):
+                cn = norm_chapa(dados["chapa"])
+                for mod in dados.get("modelos") or []:
+                    base_mod, _ = parse_info_modelo(mod)
+                    if base_mod:
+                        removidos_manual.add((cn, norm_busca(base_mod)))
+
+    # Atualiza assistente_chat_logs antigos que já foram corrigidos/aprovados
+    if perguntas_resolvidas:
+        try:
+            cur.execute("""
+                SELECT id, pergunta
+                FROM assistente_chat_logs
+                WHERE respondida = 0
+                ORDER BY id DESC
+                LIMIT 300
+            """)
+            ids_resolver = [
+                row["id"]
+                for row in cur.fetchall()
+                if norm_pergunta_key(row.get("pergunta") or "") in perguntas_resolvidas
+            ]
+            if ids_resolver:
+                placeholders = ",".join(["%s"] * len(ids_resolver))
+                cur.execute(
+                    f"UPDATE assistente_chat_logs SET respondida = 1 WHERE id IN ({placeholders})",
+                    ids_resolver,
+                )
+                resumo["logs_sincronizados"] = len(ids_resolver)
+        except Exception:
+            pass
+
+    return removidos_manual, resumo
+
+
+def sincronizar_chapa_caixas(cur, removidos_manual=None):
+    removidos_manual = removidos_manual or set()
+    sincronizados = 0
+
+    try:
+        # Carrega vínculos já existentes para não duplicar variantes 1x/2x
+        cur.execute("""
+            SELECT chapa_normalizada, modelo_caixa
+            FROM assistente_chapa_caixas
+        """)
+        existentes = set()
+        for r in cur.fetchall():
+            base_ex, _ = parse_info_modelo(r["modelo_caixa"])
+            if base_ex:
+                existentes.add((norm_chapa(r["chapa_normalizada"]), norm_busca(base_ex)))
+
+        cur.execute("""
+            SELECT i.modelo, i.medida, i.material, i.chapa_modelos
+            FROM insumos i
+            JOIN categorias_insumo c ON c.id = i.categoria_id
+            WHERE i.ativo = 1
+              AND c.slug = 'chapas'
+              AND i.chapa_modelos IS NOT NULL
+              AND TRIM(i.chapa_modelos) <> ''
         """)
         for r in cur.fetchall():
             chapa_cod = str(r["modelo"] or "").strip().upper()[:80]
@@ -80,95 +232,213 @@ def sincronizar_chapa_caixas(cur):
             if not chapa_norm:
                 continue
 
-            detalhe = " • ".join(
-                p for p in [r["medida"], r["material"] if r["material"] != "NA" else None] if p
-            ) or None
+            medida_limpa = str(r.get("medida") or "").strip()
 
-            modelos = [
-                m.strip()[:160]
-                for m in re.split(r"[,;\n]+", str(r["chapa_modelos"]))
-                if m.strip()
-            ]
-            for mod in modelos:
+            for mod_raw in split_modelos(r["chapa_modelos"]):
+                base_mod, qtd_por_caixa = parse_info_modelo(mod_raw)
+                if not base_mod:
+                    continue
+
+                chave_base = (chapa_norm, norm_busca(base_mod))
+                if chave_base in removidos_manual or chave_base in existentes:
+                    continue
+
+                modelo_final = (
+                    f"{base_mod} (2 chapas)" if qtd_por_caixa == 2 else base_mod
+                )[:160]
+
+                obs_partes = [
+                    "Utiliza 2 chapas por unidade (2x)"
+                    if qtd_por_caixa == 2
+                    else "Utiliza 1 chapa por unidade",
+                    f"Medida: {medida_limpa} mm" if medida_limpa else None,
+                ]
+                observacao = " | ".join(p for p in obs_partes if p)[:255]
+
                 cur.execute("""
                     INSERT IGNORE INTO assistente_chapa_caixas
                       (chapa_codigo, chapa_normalizada, modelo_caixa, observacao, criado_por_nome)
                     VALUES (%s, %s, %s, %s, 'Python ML')
-                """, (chapa_cod, chapa_norm, mod, detalhe))
+                """, (chapa_cod, chapa_norm, modelo_final, observacao))
                 if cur.rowcount > 0:
                     sincronizados += 1
+                    existentes.add(chave_base)
     except Exception:
         pass
+
     return sincronizados
 
 
-def aprender_sinonimos_de_logs(cur):
+def eh_sinonimo_auto_valido(origem, destino, palavras_genericas):
+    o = norm_txt(origem)
+    d = norm_txt(destino)
+    if not o or not d or o == d:
+        return False
+    if len(o) < 5 or len(d) < 4:
+        return False
+    if o in palavras_genericas:
+        return False
+    # PYTHON_AUTO só corrige erros de digitação de palavra única (ex.: klaibin -> klabin, sapelva -> sapelba)
+    if " " in o or " " in d:
+        return False
+    # Nunca trocar termos com códigos alfanuméricos diferentes (ex.: a1 != c1, n40 != n45)
+    if extrair_codigos_alfa(o) != extrair_codigos_alfa(d):
+        return False
+    return True
+
+
+def aprender_sinonimos_de_logs(cur, itens_ecoflow=None):
+    itens_ecoflow = itens_ecoflow or []
+
     cur.execute("SELECT nome FROM fornecedores WHERE ativo = 1")
-    fornecedores = {norm_txt(r["nome"]): "FORNECEDOR" for r in cur.fetchall() if r["nome"]}
+    fornecedores = {
+        norm_txt(r["nome"]): "FORNECEDOR"
+        for r in cur.fetchall()
+        if r.get("nome")
+    }
 
     cur.execute("SELECT DISTINCT modelo, chapa_modelos FROM insumos WHERE ativo = 1")
-    modelos_vocab = {}
-    for r in cur.fetchall():
-        if r["modelo"]:
-            modelos_vocab[norm_txt(r["modelo"])] = "MATERIAL"
-        if r["chapa_modelos"]:
-            for mod in re.split(r"[,;\n]+", str(r["chapa_modelos"])):
-                m_norm = norm_txt(mod)
-                if len(m_norm) >= 4:
-                    modelos_vocab[m_norm] = "MATERIAL"
+    termos_conhecidos = set(fornecedores.keys())
+    contagem_palavras_compostas = {}
+    modelos_palavra_unica = {}
 
-    vocabulario = {**fornecedores, **modelos_vocab}
-    chaves = list(vocabulario.keys())
+    def registrar_termo_conhecido(texto):
+        t_norm = norm_busca(texto)
+        if not t_norm:
+            return
+        termos_conhecidos.add(t_norm)
+        palavras = re.findall(r"[a-z0-9]+", t_norm)
+        if len(palavras) > 1:
+            for p in set(palavras):
+                contagem_palavras_compostas[p] = contagem_palavras_compostas.get(p, 0) + 1
+        elif len(t_norm) >= 5 and not extrair_codigos_alfa(t_norm):
+            modelos_palavra_unica[t_norm] = "MATERIAL"
+
+    for r in cur.fetchall():
+        if r.get("modelo"):
+            registrar_termo_conhecido(r["modelo"])
+        if r.get("chapa_modelos"):
+            for mod in split_modelos(r["chapa_modelos"]):
+                base_mod, _ = parse_info_modelo(mod)
+                registrar_termo_conhecido(base_mod)
+
+    # Inclui modelos aprendidos em assistente_chapa_caixas
+    try:
+        cur.execute("SELECT DISTINCT chapa_codigo, modelo_caixa FROM assistente_chapa_caixas")
+        for r in cur.fetchall():
+            if r.get("chapa_codigo"):
+                registrar_termo_conhecido(r["chapa_codigo"])
+            if r.get("modelo_caixa"):
+                base_mod, _ = parse_info_modelo(r["modelo_caixa"])
+                registrar_termo_conhecido(base_mod)
+    except Exception:
+        pass
+
+    # Inclui itens_catalogo do Ecoflow para nunca "corrigir" nomes válidos do catálogo
+    for nome_eco in itens_ecoflow:
+        registrar_termo_conhecido(nome_eco)
+
+    # Qualquer palavra que apareça como prefixo/parte de 2+ modelos compostos é genérica
+    # (ex.: "maleta", "orbi", "bolo", "retangular", "quadrada", "conjugada", "separada")
+    palavras_genericas = {
+        p for p, cnt in contagem_palavras_compostas.items() if cnt >= 2
+    }
+    stopwords = {
+        "qual", "quais", "quanto", "quantos", "quanta", "quantas",
+        "tenho", "temos", "estoque", "chapa", "chapas", "pallet", "pallets",
+        "palete", "paletes", "para", "como", "esta", "estao", "aberto",
+        "abertos", "pedido", "pedidos", "material", "medida", "medidas",
+        "fornecedor", "fornecedores", "categoria", "categorias", "insumo",
+        "insumos", "caixa", "caixas", "modelo", "modelos", "referencia",
+        "relatorio", "planilha", "excel", "pdf", "geral", "hoje", "leila",
+        "maleta", "conjugada", "separada", "retangular", "quadrada",
+        "calzone", "balde", "combo", "stuffed", "alca", "cesta", "basica",
+        "bolo", "pizza", "orbi", "nova", "forma", "farma", "pardo", "branco",
+        "fazem", "fazer", "produz", "produzir", "fabrica", "fabricar", "unidade"
+    }
+    palavras_bloqueadas = stopwords | palavras_genericas
+
+    # Remove sinônimos PYTHON_AUTO antigos que violem a nova regra (ex.: maleta -> maleta m)
+    limpos = 0
+    try:
+        cur.execute("""
+            SELECT id, termo_origem, termo_destino
+            FROM assistente_sinonimos
+            WHERE origem = 'PYTHON_AUTO'
+        """)
+        ids_remover = [
+            r["id"]
+            for r in cur.fetchall()
+            if not eh_sinonimo_auto_valido(r["termo_origem"], r["termo_destino"], palavras_bloqueadas)
+        ]
+        if ids_remover:
+            placeholders = ",".join(["%s"] * len(ids_remover))
+            cur.execute(f"DELETE FROM assistente_sinonimos WHERE id IN ({placeholders})", ids_remover)
+            limpos = len(ids_remover)
+    except Exception:
+        pass
+
+    # Vocabulário elegível para correção automática de digitação (apenas palavras únicas seguras)
+    vocabulario_auto = {}
+    for forn_norm, tipo in fornecedores.items():
+        if " " not in forn_norm and len(forn_norm) >= 5:
+            vocabulario_auto[forn_norm] = tipo
+    for mod_norm, tipo in modelos_palavra_unica.items():
+        if mod_norm not in palavras_bloqueadas:
+            vocabulario_auto[mod_norm] = tipo
+
+    chaves = list(vocabulario_auto.keys())
     if not chaves:
-        return 0
+        return 0, limpos
 
     cur.execute("""
         SELECT pergunta FROM assistente_chat_logs
         WHERE respondida = 0
         ORDER BY id DESC LIMIT 200
     """)
-    stopwords = {
-        "qual", "quais", "quanto", "quantos", "quanta", "quantas",
-        "tenho", "temos", "estoque", "chapa", "chapas", "pallet", "pallets",
-        "palete", "paletes", "para", "como", "esta", "estao", "aberto",
-        "abertos", "pedido", "pedidos", "material", "medida", "fornecedor",
-        "fornecedores", "categoria", "categorias", "insumo", "insumos",
-        "caixa", "caixas", "modelo", "modelos", "referencia", "relatorio",
-        "planilha", "excel", "pdf", "geral", "hoje", "leila"
-    }
-    aprendidos = 0
 
+    aprendidos = 0
     for row in cur.fetchall():
-        tokens = re.findall(r"[a-z0-9]{4,}", norm_txt(row["pergunta"]))
+        tokens = re.findall(r"[a-z0-9]{5,}", norm_txt(row["pergunta"]))
         for tok in tokens:
-            if tok in stopwords or tok in vocabulario:
+            if tok in palavras_bloqueadas or tok in termos_conhecidos:
                 continue
-            match = difflib.get_close_matches(tok, chaves, n=1, cutoff=0.82)
+            if extrair_codigos_alfa(tok):
+                continue
+            match = difflib.get_close_matches(tok, chaves, n=1, cutoff=0.86)
             if match:
                 destino = match[0]
+                if not eh_sinonimo_auto_valido(tok, destino, palavras_bloqueadas):
+                    continue
                 cur.execute("""
                     INSERT IGNORE INTO assistente_sinonimos
                       (termo_origem, termo_destino, tipo, origem, criado_por_nome)
                     VALUES (%s, %s, %s, 'PYTHON_AUTO', 'Python ML')
-                """, (tok, destino, vocabulario[destino]))
+                """, (tok, destino, vocabulario_auto[destino]))
                 if cur.rowcount > 0:
                     aprendidos += 1
-    return aprendidos
+
+    return aprendidos, limpos
 
 
 def treinar():
-    fator_demanda = obter_fator_demanda_ecoflow()
+    fator_demanda, itens_ecoflow = obter_dados_ecoflow()
     conn = connect_db("")
     insumos_atualizados = 0
     fornecedores_atualizados = 0
     sinonimos_aprendidos = 0
+    sinonimos_limpos = 0
     chapa_caixas_sinc = 0
+    resumo_modal = {"aprovacoes_total": 0, "correcoes_ativas": 0, "logs_sincronizados": 0}
 
     try:
         with conn.cursor() as cur:
+            # 0. Consolida aprovações/correções do modal '?' da Leila
+            removidos_manual, resumo_modal = consolidar_aprendizado_modal(cur)
+
             # 1. Lista todos os insumos ativos com a unidade de estoque da categoria
             cur.execute("""
-                SELECT i.id, i.categoria_id, c.unidade_estoque
+                SELECT i.id, i.categoria_id, c.slug AS categoria_slug, c.unidade_estoque
                 FROM insumos i
                 JOIN categorias_insumo c ON c.id = i.categoria_id
                 WHERE i.ativo = 1
@@ -176,6 +446,7 @@ def treinar():
             insumos = cur.fetchall()
 
             # 2. Relação real unidade_compra / unidade_estoque (ex.: chapas por pallet)
+            # 2A) Histórico de recebimentos
             cur.execute("""
                 SELECT pi.insumo_id, r.qtd_entregue, r.qtd_entrada_estoque
                 FROM recebimentos r
@@ -189,6 +460,26 @@ def treinar():
                     float(r["qtd_entregue"]) / float(r["qtd_entrada_estoque"])
                 )
 
+            # 2B) Saldo atual com qtd_chapas cadastrado em estoque_saldos (categoria chapas)
+            try:
+                cur.execute("""
+                    SELECT es.insumo_id, es.saldo_atual, es.qtd_chapas
+                    FROM estoque_saldos es
+                    JOIN insumos i ON i.id = es.insumo_id
+                    JOIN categorias_insumo c ON c.id = i.categoria_id
+                    WHERE c.slug = 'chapas'
+                      AND es.saldo_atual > 0
+                      AND es.qtd_chapas IS NOT NULL
+                      AND es.qtd_chapas > 0
+                """)
+                for r in cur.fetchall():
+                    iid = r["insumo_id"]
+                    ratios.setdefault(iid, []).append(
+                        float(r["qtd_chapas"]) / float(r["saldo_atual"])
+                    )
+            except Exception:
+                pass
+
             # 3. Lote histórico de compra por insumo (mediana para evitar distorções)
             cur.execute("""
                 SELECT insumo_id, qtd_pedida
@@ -199,7 +490,7 @@ def treinar():
             for r in cur.fetchall():
                 lotes.setdefault(r["insumo_id"], []).append(float(r["qtd_pedida"]))
 
-            # 4. Consumo real (últimos 60 dias) por insumo
+            # 4. Consumo real (últimos 60 dias): prioriza SAIDA_PRODUCAO e usa AJUSTE_MANUAL negativo como fallback
             cur.execute("""
                 SELECT es.insumo_id,
                        SUM(ABS(m.quantidade_delta)) AS total_saida,
@@ -212,6 +503,22 @@ def treinar():
                 GROUP BY es.insumo_id
             """)
             consumos = {r["insumo_id"]: r for r in cur.fetchall()}
+
+            cur.execute("""
+                SELECT es.insumo_id,
+                       SUM(ABS(m.quantidade_delta)) AS total_saida,
+                       COUNT(*) AS amostras,
+                       GREATEST(DATEDIFF(MAX(m.criado_em), MIN(m.criado_em)), 1) AS janela_dias
+                FROM movimentacoes_estoque m
+                JOIN estoque_saldos es ON es.id = m.estoque_saldo_id
+                WHERE m.tipo = 'AJUSTE_MANUAL'
+                  AND m.quantidade_delta < 0
+                  AND m.criado_em >= DATE_SUB(NOW(), INTERVAL 60 DAY)
+                GROUP BY es.insumo_id
+            """)
+            for r in cur.fetchall():
+                if r["insumo_id"] not in consumos:
+                    consumos[r["insumo_id"]] = r
 
             # 5. Prazo real e atrasos por fornecedor
             cur.execute("""
@@ -277,7 +584,7 @@ def treinar():
             for ins in insumos:
                 iid = ins["id"]
                 r_list = ratios.get(iid, [])
-                chapas_pallet = round(statistics.mean(r_list), 2) if r_list else None
+                chapas_pallet = round(statistics.median(r_list), 2) if r_list else None
 
                 l_list = lotes.get(iid, [])
                 lote_padrao = round(statistics.median(l_list), 2) if l_list else None
@@ -312,9 +619,9 @@ def treinar():
                 """, (iid, chapas_pallet, consumo_diario, lote_padrao, minimo_sug, len(r_list), amostras_cons))
                 insumos_atualizados += 1
 
-            # 7. Aprende sinônimos de erros de digitação e sincroniza Chapa -> Caixas
-            sinonimos_aprendidos = aprender_sinonimos_de_logs(cur)
-            chapa_caixas_sinc = sincronizar_chapa_caixas(cur)
+            # 7. Sincroniza Chapa -> Caixas (respeitando 2x e remoções) e aprende sinônimos seguros
+            chapa_caixas_sinc = sincronizar_chapa_caixas(cur, removidos_manual)
+            sinonimos_aprendidos, sinonimos_limpos = aprender_sinonimos_de_logs(cur, itens_ecoflow)
 
         conn.commit()
         print(json.dumps({
@@ -322,7 +629,12 @@ def treinar():
             "insumos_analisados": insumos_atualizados,
             "fornecedores_analisados": fornecedores_atualizados,
             "sinonimos_aprendidos": sinonimos_aprendidos,
+            "sinonimos_auto_limpos": sinonimos_limpos,
             "chapa_caixas_sincronizadas": chapa_caixas_sinc,
+            "itens_catalogo_ecoflow": len(itens_ecoflow),
+            "aprovacoes_total": resumo_modal["aprovacoes_total"],
+            "correcoes_ativas": resumo_modal["correcoes_ativas"],
+            "logs_resolvidos": resumo_modal["logs_sincronizados"],
             "fator_demanda_ecoflow": round(fator_demanda, 2)
         }))
     except Exception as exc:

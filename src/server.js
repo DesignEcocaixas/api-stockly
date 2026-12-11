@@ -4,6 +4,8 @@ const cors = require('cors');
 const helmet = require('helmet');
 const { authRequired } = require('./middleware/auth');
 
+const { iniciarAgendamentoPeriodico } = require('./services/leilaTrainer');
+
 const app = express();
 const allowedOrigins = (process.env.CORS_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
 
@@ -34,16 +36,25 @@ const { stocklyPool, ecoflowPool } = require('./config/db');
 const PORT = process.env.PORT || 3065;
 app.listen(PORT, async () => {
   console.log(`Stockly API rodando em http://localhost:${PORT}`);
+  let stocklyOk = false;
+
   try {
     const [[stk]] = await stocklyPool.query('SELECT COUNT(*) AS total FROM vw_estoque_alertas');
     console.log(`[OK] stockly_db conectado (${stk.total} itens no estoque)`);
+    stocklyOk = true;
   } catch (err) {
     console.error('[ERRO] stockly_db:', err.message);
   }
+
   try {
     const [[eco]] = await ecoflowPool.query('SELECT COUNT(*) AS total FROM usuarios WHERE email IS NOT NULL');
     console.log(`[OK] sistema_gestao conectado (${eco.total} usuários com login)`);
   } catch (err) {
     console.error('[ERRO] sistema_gestao:', err.message);
+  }
+
+  if (stocklyOk) {
+    iniciarAgendamentoPeriodico(60);
+    console.log('[OK] Treino automático da Leila ativo (interações + ciclo de 60 min)');
   }
 });
