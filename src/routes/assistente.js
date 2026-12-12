@@ -1082,6 +1082,86 @@ router.get('/chips', async (req, res) => {
   }
 });
 
+// ==================== 2B. FRASES DINÂMICAS PARA O INPUT DO CHAT ====================
+router.get('/frases-placeholder', async (req, res) => {
+  try {
+    const frases = [];
+    const vistos = new Set();
+    const addFrase = (txt) => {
+      const limpa = String(txt || '').trim().replace(/\s+/g, ' ');
+      if (!limpa || limpa.length < 10 || limpa.length > 68) return;
+      const chave = normalizar(limpa);
+      if (vistos.has(chave)) return;
+      vistos.add(chave);
+      frases.push(limpa);
+    };
+
+    // 1. Perguntas aprovadas ou corrigidas no modal '?'
+    try {
+      const [aprendidas] = await stocklyPool.query(`
+        SELECT pergunta_original
+        FROM assistente_aprendizado
+        WHERE ativo = 1
+          AND pergunta_original IS NOT NULL
+          AND CHAR_LENGTH(pergunta_original) BETWEEN 10 AND 68
+        ORDER BY RAND()
+        LIMIT 8
+      `);
+      aprendidas.forEach(r => addFrase(r.pergunta_original));
+    } catch {}
+
+    // 2. Perguntas reais respondidas com sucesso no histórico de conversas
+    try {
+      const [logs] = await stocklyPool.query(`
+        SELECT pergunta
+        FROM assistente_chat_logs
+        WHERE respondida = 1
+          AND intencao NOT IN ('SAUDACAO', 'AGRADECIMENTO', 'AJUDA')
+          AND CHAR_LENGTH(pergunta) BETWEEN 10 AND 68
+        GROUP BY pergunta
+        ORDER BY RAND()
+        LIMIT 10
+      `);
+      logs.forEach(r => addFrase(r.pergunta));
+    } catch {}
+
+    // 3. Exemplos dinâmicos com modelos/chapas e fornecedores reais do banco
+    try {
+      const [caixas] = await stocklyPool.query(`
+        SELECT chapa_codigo, modelo_caixa
+        FROM assistente_chapa_caixas
+        ORDER BY RAND()
+        LIMIT 4
+      `);
+      for (const c of caixas) {
+        const modLimpo = String(c.modelo_caixa || '').replace(/\s*\(2 chapas\)/i, '').trim();
+        if (modLimpo) addFrase(`Qual chapa faz a ${modLimpo}?`);
+        if (c.chapa_codigo) addFrase(`Qual a medida da chapa ${c.chapa_codigo}?`);
+      }
+    } catch {}
+
+    try {
+      const [forns] = await stocklyPool.query(`
+        SELECT nome FROM fornecedores WHERE ativo = 1 ORDER BY RAND() LIMIT 2
+      `);
+      forns.forEach(f => addFrase(`Qual o padrão de prazo da ${f.nome}?`));
+    } catch {}
+
+    // Embaralha tudo no servidor
+    for (let i = frases.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [frases[i], frases[j]] = [frases[j], frases[i]];
+    }
+
+    res.json(frases.slice(0, 18));
+  } catch (err) {
+    console.error('Erro frases-placeholder:', err);
+    res.json([]);
+  }
+});
+
+// ==================== 3. HISTÓRICO SALVO (CONSULTA VIA API) ====================
+
 // ==================== 3. HISTÓRICO SALVO (CONSULTA VIA API) ====================
 router.get('/chat/historico', async (req, res) => {
   try {
