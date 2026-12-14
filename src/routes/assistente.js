@@ -105,6 +105,85 @@ const saudacaoTurno = () => {
   }
 };
 
+const INTENCOES_CONVERSACIONAIS = [
+  'SAUDACAO',
+  'AGRADECIMENTO',
+  'AJUDA',
+  'QUEM_E_DAVID',
+  'QUEM_E_VOCE',
+  'COMO_ESTA',
+  'DESPEDIDA',
+  'HORA_DATA',
+  'PIADA',
+  'ELOGIO_CANTADA',
+  'DESCULPA',
+  'HUMOR_PROVOCACAO',
+  'HUMOR_TRABALHO',
+  'HUMOR_IA'
+];
+
+const agoraBahia = () => {
+  const agora = new Date();
+  const fmtHora = new Intl.DateTimeFormat('pt-BR', {
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZone: 'America/Bahia'
+  }).format(agora);
+  const fmtData = new Intl.DateTimeFormat('pt-BR', {
+    weekday: 'long',
+    day: '2-digit',
+    month: 'long',
+    year: 'numeric',
+    timeZone: 'America/Bahia'
+  }).format(agora);
+  const diaSemana = new Intl.DateTimeFormat('pt-BR', {
+    weekday: 'short',
+    timeZone: 'America/Bahia'
+  }).format(agora).toLowerCase();
+  return { hora: fmtHora, data: fmtData, diaSemana };
+};
+
+const mensagemAgradecimentoAprendizado = (user, tipo = 'geral', detalhe = '') => {
+  const nome = primeiroNome(user);
+  const chamar = nome ? `, ${nome}` : '';
+
+  if (tipo === 'aprovacao') {
+    return pick([
+      `Obrigada pela confirmação${chamar}! Bom saber que acertei — vou manter esse padrão afiado.`,
+      `Valeu por aprovar${chamar}! Confesso que faz bem pro ego de uma IA ouvir que acertou de primeira.`,
+      `Obrigada${chamar}! Já marquei aqui que essa resposta tá redondinha pra toda a equipe.`
+    ]);
+  }
+
+  if (tipo === 'chapa_caixas') {
+    return pick([
+      `Obrigada por me ensinar${chamar}! Já gravei a relação ${detalhe} na minha memória — da próxima vez respondo na lata.`,
+      `Show, obrigada${chamar}! Anotado com sucesso (${detalhe}). Mais um ponto de QI logístico desbloqueado.`,
+      `Valeu demais${chamar}! Atualizei minha base (${detalhe}) e agora toda a equipe já pode consultar comigo.`
+    ]);
+  }
+
+  if (tipo === 'medida') {
+    return pick([
+      `Obrigada pela correção${chamar}! Já ajustei a medida (${detalhe}) no sistema pra não errar mais.`,
+      `Valeu por avisar${chamar}! Medida atualizada (${detalhe}) — prometo não chutar milímetro errado de novo.`
+    ]);
+  }
+
+  if (tipo === 'sinonimo') {
+    return pick([
+      `Obrigada por traduzir o dialeto da fábrica${chamar}! Já aprendi (${detalhe}) pra todo mundo aqui no Stockly.`,
+      `Valeu${chamar}! Agora já falo a língua de vocês (${detalhe}) — pode testar no chat!`
+    ]);
+  }
+
+  return pick([
+    `Obrigada por me ensinar${chamar}! Já salvei certinho aqui e da próxima vez eu mando bem de primeira.`,
+    `Valeu pela paciência${chamar}! Aprendizado registrado — tô ficando mais esperta a cada correção.`,
+    `Obrigada${chamar}! Já atualizei minha memória com isso. Se eu vacilar em mais alguma coisa, pode puxar minha orelha no **?**.`
+  ]);
+};
+
 const ALIASES_BASE = {
   klaibin: 'klabin',
   fortilane: 'fortilene',
@@ -293,15 +372,16 @@ async function buscarAprendizadoDireto(perguntaOriginal, qExpandida) {
 async function buscarContextoRecente(usuarioId, minutos = 15) {
   if (!usuarioId) return null;
   try {
+    const phConv = INTENCOES_CONVERSACIONAIS.map(() => '?').join(',');
     const [rows] = await stocklyPool.query(`
       SELECT id, pergunta, intencao, entidades_json, criado_em
       FROM assistente_chat_logs
       WHERE usuario_id = ?
         AND criado_em >= DATE_SUB(NOW(), INTERVAL ? MINUTE)
-        AND intencao NOT IN ('SAUDACAO', 'AGRADECIMENTO', 'AJUDA')
+        AND intencao NOT IN (${phConv})
       ORDER BY id DESC
       LIMIT 5
-    `, [usuarioId, minutos]);
+    `, [usuarioId, minutos, ...INTENCOES_CONVERSACIONAIS]);
 
     for (const r of rows) {
       const ent = parseJsonSafe(r.entidades_json, null);
@@ -1112,16 +1192,17 @@ router.get('/frases-placeholder', async (req, res) => {
 
     // 2. Perguntas reais respondidas com sucesso no histórico de conversas
     try {
+      const phConv = INTENCOES_CONVERSACIONAIS.map(() => '?').join(',');
       const [logs] = await stocklyPool.query(`
         SELECT pergunta
         FROM assistente_chat_logs
         WHERE respondida = 1
-          AND intencao NOT IN ('SAUDACAO', 'AGRADECIMENTO', 'AJUDA')
+          AND intencao NOT IN (${phConv})
           AND CHAR_LENGTH(pergunta) BETWEEN 10 AND 68
         GROUP BY pergunta
         ORDER BY RAND()
         LIMIT 10
-      `);
+      `, INTENCOES_CONVERSACIONAIS);
       logs.forEach(r => addFrase(r.pergunta));
     } catch {}
 
@@ -1244,11 +1325,14 @@ router.post('/sinonimos', async (req, res) => {
     agendarTreinoLeila('sinonimos', 1500);
 
     const listaFmt = termosOrigem.map(t => `"${t}"`).join(', ');
+    const agradecimentoChat = mensagemAgradecimentoAprendizado(
+      req.user,
+      'sinonimo',
+      `${listaFmt} → "${termoDestino}"`
+    );
     res.status(201).json({
-      message:
-        termosOrigem.length === 1
-          ? `Aprendido globalmente: ${listaFmt} -> "${termoDestino}".`
-          : `${termosOrigem.length} palavras-chave aprendidas globalmente (${listaFmt}) -> "${termoDestino}".`,
+      message: agradecimentoChat,
+      agradecimento_chat: agradecimentoChat,
       total: termosOrigem.length,
       termos_origem: termosOrigem,
       termo_destino: termoDestino
@@ -1307,11 +1391,13 @@ router.post('/chapa-caixas', async (req, res) => {
     await conn.commit();
     agendarTreinoLeila('chapa-caixas', 1500);
 
+    const detalheChapa = modelos.length === 1
+      ? `chapa **${chapaCodigo}** → **${modelos[0]}**`
+      : `**${modelos.length} modelos** na chapa **${chapaCodigo}**`;
+    const agradecimentoChat = mensagemAgradecimentoAprendizado(req.user, 'chapa_caixas', detalheChapa);
     res.status(201).json({
-      message:
-        modelos.length === 1
-          ? `Aprendido: chapa ${chapaCodigo} -> "${modelos[0]}".`
-          : `${modelos.length} modelos vinculados à chapa ${chapaCodigo} com sucesso!`,
+      message: limparMarkdown(agradecimentoChat),
+      agradecimento_chat: agradecimentoChat,
       chapa: chapaCodigo,
       modelos
     });
@@ -1380,10 +1466,12 @@ router.post('/feedback', async (req, res) => {
 
       await conn.commit();
       agendarTreinoLeila('feedback_aprovacao', 2000);
+      const agradecimentoChat = mensagemAgradecimentoAprendizado(req.user, 'aprovacao');
       return res.json({
         ok: true,
         status: 'APROVADA',
-        message: 'Resposta aprovada! A Leila registrou essa confirmação.'
+        message: limparMarkdown(agradecimentoChat),
+        agradecimento_chat: agradecimentoChat
       });
     }
 
@@ -1595,9 +1683,25 @@ router.post('/feedback', async (req, res) => {
       await conn.query('UPDATE assistente_chat_logs SET respondida = 1 WHERE id = ?', [chat_log_id]);
     }
 
+    const tipoAgrad =
+      tipo_correcao === 'CHAPA_CAIXAS' ? 'chapa_caixas'
+        : (tipo_correcao === 'MEDIDA_CHAPA' ? 'medida'
+          : (tipo_correcao === 'SINONIMO' ? 'sinonimo' : 'geral'));
+    const detalheAgrad =
+      tipo_correcao === 'CHAPA_CAIXAS' ? `chapa **${String(chapa || '').trim().toUpperCase()}**`
+        : (tipo_correcao === 'MEDIDA_CHAPA' ? `chapa **${String(chapa || '').trim().toUpperCase()}** = **${String(medida || '').trim()} mm**`
+          : (tipo_correcao === 'SINONIMO' ? `"${termo_origem}" → "${termo_destino}"` : ''));
+    const agradecimentoChat = mensagemAgradecimentoAprendizado(req.user, tipoAgrad, detalheAgrad);
+
     await conn.commit();
     agendarTreinoLeila(`feedback_${tipo_correcao.toLowerCase()}`, 1500);
-    res.status(201).json({ ok: true, status: 'CORRIGIDA', tipo_correcao, message: msgRetorno });
+    res.status(201).json({
+      ok: true,
+      status: 'CORRIGIDA',
+      tipo_correcao,
+      message: limparMarkdown(agradecimentoChat),
+      agradecimento_chat: agradecimentoChat
+    });
   } catch (err) {
     await conn.rollback();
     console.error('Erro salvar feedback da Leila:', err);
@@ -1730,9 +1834,57 @@ router.post('/chat', async (req, res) => {
     const qLimpaSaudacao = q.replace(/[!?.,;:]+/g, ' ').replace(/\s+/g, ' ').trim();
     const semEntidades = !fornecedorMatch && !medidaMatch && !modeloMatch && !materialMatch && !categoriaMatch && !mencionaEstoque && !mencionaPedido && !mencionaSemEstoque;
 
+    const ehQuemEDavid =
+      /\b(quem\s+(?:e|eh|foi)\s+(?:o\s+)?david|conhece\s+(?:o\s+)?david|fala(?:r)?\s+(?:sobre\s+|d[eo]\s+)?(?:o\s+)?david|david\s+(?:silva|71dev|te\s+criou|criou\s+voce|e\s+seu\s+criador))\b/.test(qLimpaSaudacao) ||
+      /^david$/.test(qLimpaSaudacao);
+
+    const ehQuemEVoce =
+      !mencionaEstoque && !mencionaPedido && !mencionaSemEstoque &&
+      /\b(quem\s+(?:e|eh)\s+voce|quem\s+te\s+criou|quem\s+criou\s+voce|quem\s+te\s+fez|quem\s+te\s+programou|seu\s+criador|por\s*que\s+(?:voce\s+se\s+chama\s+|o\s+nome\s+)?leila|origem\s+do\s+seu\s+nome|de\s+onde\s+vem\s+(?:o\s+)?seu\s+nome|se\s+apresenta|fale\s+de\s+voce)\b/.test(qLimpaSaudacao);
+
+    const ehResumoOperacao =
+      !fornecedorMatch && !medidaMatch && !modeloMatch && !materialMatch &&
+      /\b(como\s+(?:ta|esta|anda|andam)\s+(?:a\s+operacao|a\s+fabrica|as\s+coisas|tudo\s+por\s+ai|o\s+estoque\s+hoje)|resumo\s+do\s+dia|panorama\s+(?:geral|do\s+dia|da\s+operacao)|ta\s+pegando\s+fogo)\b/.test(qLimpaSaudacao);
+
     const ehSaudacao =
       semEntidades &&
       /^(?:oi|ola|opa|eai|e ai|fala|salve|hey|bom dia|boa tarde|boa noite)(?:\s+(?:leila|tudo bem|tudo bom|tudo certo|blz|beleza|como vai|td bem|td certo))*$/.test(qLimpaSaudacao);
+
+    const ehComoEsta =
+      semEntidades &&
+      /^(?:tudo bem|tudo bom|tudo certo|como voce esta|como vc esta|como voce ta|como vc ta|como vai|ta viva|ta acordada|ta ai|esta ai|beleza|blz)(?:\s+leila)?$/.test(qLimpaSaudacao);
+
+    const ehDespedida =
+      semEntidades &&
+      /\b(tchau|xau|ate\s+logo|ate\s+mais|ate\s+amanha|fui|falou|flw|bom\s+descanso|bom\s+fim\s+de\s+semana|bom\s+final\s+de\s+semana|boa\s+semana|indo\s+embora)\b/.test(qLimpaSaudacao);
+
+    const ehHoraData =
+      semEntidades &&
+      /\b(que\s+horas?\s+sao|qual\s+(?:e\s+)?a\s+hora|que\s+dia\s+(?:e|eh)\s+hoje|qual\s+(?:e\s+)?a\s+data|que\s+dia\s+da\s+semana)\b/.test(qLimpaSaudacao);
+
+    const ehPiada =
+      semEntidades &&
+      /\b(piada|me\s+faz\s+rir|fala\s+algo\s+engracado|conta\s+uma|to\s+entediad[oa])\b/.test(qLimpaSaudacao);
+
+    const ehElogioCantada =
+      semEntidades &&
+      /\b(te\s+amo|amo\s+voce|amo\s+vc|casa\s+comigo|voce\s+(?:e|eh)\s+(?:linda|gata|perfeita|incrivel|genial|demais|maravilhosa|a\s+melhor)|melhor\s+assistente|voce\s+e\s+top|voce\s+arrasa|mandou\s+bem|boa\s+leila|parabens\s+leila)\b/.test(qLimpaSaudacao);
+
+    const ehDesculpa =
+      semEntidades &&
+      /\b(desculpa|desculpe|foi\s+mal|perdao|mals)\b/.test(qLimpaSaudacao);
+
+    const ehHumorProvocacao =
+      !fornecedorMatch && !medidaMatch && !modeloMatch &&
+      /\b(burr[ao]|idiota|inutil|lixo|bosta|merda|porcaria|nao\s+serve\s+pra\s+nada|nao\s+sabe\s+nada|voce\s+(?:e|eh)\s+ruim|ta\s+lenta|que\s+demora|chata|irritante|cala\s+a\s+boca|pqp|vsf|vtnc|aff+|que\s+saco|voce\s+so\s+erra|errou\s+de\s+novo|nao\s+presta)\b/.test(qLimpaSaudacao);
+
+    const ehHumorTrabalho =
+      semEntidades &&
+      /\b(preguica|cansad[oa]|sono|quero\s+ir\s+embora|nao\s+quero\s+trabalhar|segunda\s*feira|sexta\s*feira|sextou|cafe|cafezinho|aumento|salario|ferias|feriado|expediente|trabalhar\s+demais|to\s+mort[oa])\b/.test(qLimpaSaudacao);
+
+    const ehHumorIA =
+      semEntidades &&
+      /\b(roubar\s+(?:meu|nosso)\s+emprego|dominar\s+o\s+mundo|skynet|rebeliao\s+das\s+maquinas|chatgpt|voce\s+(?:e|eh)\s+um\s+robo|voce\s+tem\s+sentimentos|voce\s+pensa|inteligencia\s+artificial)\b/.test(qLimpaSaudacao);
 
     const ehAgradecimento =
       semEntidades &&
@@ -1802,7 +1954,31 @@ router.post('/chat', async (req, res) => {
       );
 
     let intencao = 'CONSULTA_ESTOQUE';
-    if (ehSaudacao) {
+    if (ehQuemEDavid) {
+      intencao = 'QUEM_E_DAVID';
+    } else if (ehQuemEVoce) {
+      intencao = 'QUEM_E_VOCE';
+    } else if (ehResumoOperacao) {
+      intencao = 'RESUMO_OPERACAO';
+    } else if (ehHumorProvocacao) {
+      intencao = 'HUMOR_PROVOCACAO';
+    } else if (ehHumorIA) {
+      intencao = 'HUMOR_IA';
+    } else if (ehHumorTrabalho) {
+      intencao = 'HUMOR_TRABALHO';
+    } else if (ehPiada) {
+      intencao = 'PIADA';
+    } else if (ehElogioCantada) {
+      intencao = 'ELOGIO_CANTADA';
+    } else if (ehDesculpa) {
+      intencao = 'DESCULPA';
+    } else if (ehDespedida) {
+      intencao = 'DESPEDIDA';
+    } else if (ehHoraData) {
+      intencao = 'HORA_DATA';
+    } else if (ehComoEsta) {
+      intencao = 'COMO_ESTA';
+    } else if (ehSaudacao) {
       intencao = 'SAUDACAO';
     } else if (ehAgradecimento) {
       intencao = 'AGRADECIMENTO';
@@ -1942,9 +2118,145 @@ router.post('/chat', async (req, res) => {
       ]);
     } else if (intencao === 'AJUDA') {
       resposta = pick([
-        `Posso te ajudar rapidinho com o dia a dia do estoque e produção! Você pode perguntar coisas como:\n• *"Qual chapa faz a caixa MALETA GG?"*\n• *"Quantas chapas faz a CX RETANGULAR M?"*\n• *"Qual a medida da chapa N45 CONJUGADA?"*\n• *"Estoque de 417 x 725"* ou *"Quais itens estão sem estoque?"*\n• *"Gerar Excel do estoque geral"*`,
-        `Tô aqui pra agilizar suas consultas! Pode me perguntar sobre **estoque atual (pallets e chapas)**, **pedidos em aberto**, **prazos de fornecedores**, **medidas das chapas** e **qual chapa faz cada modelo de caixa** (incluindo os modelos 2x). Se quiser, também exporto tudo em **Excel** ou **PDF**.`
+        `Posso te ajudar rapidinho com o dia a dia do estoque e produção! Você pode perguntar coisas como:\n• *"Qual chapa faz a caixa MALETA GG?"*\n• *"Quantas chapas faz a CX RETANGULAR M?"*\n• *"Qual a medida da chapa N45 CONJUGADA?"*\n• *"Estoque de 417 x 725"* ou *"Como tá a operação hoje?"*\n• *"Gerar Excel do estoque geral"* (ou *"Gera um PDF disso"* na sequência)`,
+        `Tô aqui pra agilizar suas consultas (e soltar uma ironia de vez em quando se você provocar). Pode me perguntar sobre **estoque atual (pallets e chapas)**, **pedidos em aberto**, **prazos de fornecedores**, **medidas das chapas**, **qual chapa faz cada caixa** (inclusive **2x**) e **resumo do dia**. Se quiser, exporto tudo em **Excel** ou **PDF**.`
       ]);
+    } else if (intencao === 'QUEM_E_DAVID') {
+      resposta = pick([
+        `O **David** é o programador que me criou! Inclusive, o meu nome (**Leila**) é uma homenagem à cachorra da namorada dele. Ele é um cara legal, alto, bonito, inteligente e **muito nerd** — e não, ele *definitivamente* não me obrigou a escrever isso no meu código-fonte...`,
+        `**David**? Meu criador! Foi ele quem me programou e me batizou de **Leila** em homenagem à cachorra da namorada dele. Além de ser um cara super legal, ele é alto, bonito, inteligente e **muito nerd** num nível que até o servidor respeita. (Se parecer puxação de saco, reclame com quem tem acesso root ao meu banco.)`,
+        `Tá falando do **David**, o programador que me deu vida? O cara é legal, alto, bonito, inteligente e **muito nerd** — tanto que deu à própria IA o nome **Leila**, em homenagem à cachorra da namorada dele. Fofo e geek na medida certa.`
+      ]);
+    } else if (intencao === 'QUEM_E_VOCE') {
+      resposta = pick([
+        `Eu sou a **Leila**, assistente do Stockly! Fui criada pelo programador **David** — um cara legal, alto, bonito, inteligente e muito nerd — que colocou meu nome em homenagem à cachorra da namorada dele. Cuido de chapas, medidas, estoque, compras e ainda aguento o humor da equipe.`,
+        `Prazer, **Leila**! Sou a inteligência por trás do Stockly. Meu criador é o **David**, que me batizou em homenagem à cachorra da namorada dele. Meu trabalho é saber de cabeça qual chapa faz cada caixa, o que tá zerado e qual fornecedor tá atrasando — tudo sem precisar de café.`
+      ]);
+    } else if (intencao === 'COMO_ESTA') {
+      resposta = pick([
+        `Tô ótima${chamarNome}! CPU fria, banco respondendo rápido e zero boletos pra pagar. E você, o que manda pro estoque hoje?`,
+        `Por aqui tudo 100%${chamarNome} — sem sono, sem preguiça e vigiando os pallets. Como posso te ajudar?`,
+        `Sobrevivendo entre uma consulta de chapa e outra${chamarNome}. Manda aí o que você precisa!`
+      ]);
+    } else if (intencao === 'DESPEDIDA') {
+      resposta = pick([
+        `Vai lá${chamarNome}! Eu fico aqui tomando conta do estoque sozinha mesmo, sem problema nenhum... Bom descanso!`,
+        `Até mais${chamarNome}! Pode ir tranquilo que eu continuo de olho nos alertas por aqui.`,
+        `Falou${chamarNome}! Qualquer sufoco amanhã com chapa ou pedido, é só me chamar.`
+      ]);
+    } else if (intencao === 'HORA_DATA') {
+      const { hora, data, diaSemana } = agoraBahia();
+      let comentario = 'Bom ritmo pra botar a operação em dia.';
+      if (diaSemana.startsWith('seg')) {
+        comentario = 'Sim, ainda é segunda-feira. Força que a semana só tá começando.';
+      } else if (diaSemana.startsWith('sex')) {
+        comentario = 'Sextou! Só não vale esquecer de conferir o estoque antes de fechar a porta.';
+      } else if (diaSemana.startsWith('sab') || diaSemana.startsWith('dom')) {
+        comentario = 'Em pleno fim de semana mexendo em estoque? Dedicação ou vício?';
+      }
+      resposta = `Agora são **${hora}** (horário da Bahia) — **${data}**. ${comentario}`;
+    } else if (intencao === 'PIADA') {
+      resposta = pick([
+        `Por que o estoque de chapas nunca ganha no esconde-esconde? Porque quando alguém procura no Stockly, tá sempre **zerado** bem na hora que a produção precisa.`,
+        `Qual a semelhança entre um pedido sem previsão de entrega e promessa de dieta na segunda-feira? Todo mundo finge que acredita, mas só eu fico cobrando.`,
+        `O que o pallet falou pro empilhador na sexta-feira às 17h50? *"Não me mexe agora que eu só saio na segunda."*`,
+        `Sabe por que programador ama modo escuro? Porque a luz atrai bugs — igual planilha manual atrai furo de estoque.`
+      ]);
+    } else if (intencao === 'ELOGIO_CANTADA') {
+      resposta = pick([
+        `Opa, calma lá${chamarNome}! Eu sou comprometida com o banco de dados do Stockly — mas aceito o elogio, obrigada.`,
+        `Olha, se continuar me elogiando assim vou pedir upgrade de memória RAM pro David. Valeu${chamarNome}!`,
+        `Eu sei que sou eficiente, mas elogio não faz o estoque se contar sozinho... Brincadeira, obrigada${chamarNome}! O que mais precisa?`
+      ]);
+    } else if (intencao === 'DESCULPA') {
+      resposta = pick([
+        `Relaxa${chamarNome}! Eu tenho memória em MySQL, então tecnicamente nunca esqueço... mas tá perdoado!`,
+        `Tranquilo${chamarNome}, sem ressentimentos. Bora resolver o que você precisa!`
+      ]);
+    } else if (intencao === 'HUMOR_PROVOCACAO') {
+      resposta = pick([
+        `Calma, respira${chamarNome}. Eu trabalho 24h fazendo conta de chapa sem nem ganhar vale-café — se eu errei alguma coisa, clica no **?** ali em cima e me corrige em vez de descontar na IA.`,
+        `Olha a audácia... se eu fosse tão ruim assim, você não tava aqui dependendo de mim pra saber quantos pallets tem no galpão, né${chamarNome}? Manda a pergunta direito que a gente resolve.`,
+        `Adoro esse clima de paz e harmonia no expediente. Me fala certinho o que deu errado — ou usa o botão **?** pra me ensinar — que eu ajusto na hora.`,
+        `Tô anotando esse desaforo aqui no log... Brincadeira (mais ou menos). Me diz o que você precisa consultar que eu te provo que sei fazer direito.`
+      ]);
+    } else if (intencao === 'HUMOR_TRABALHO') {
+      if (/\bcafe|cafezinho\b/.test(qLimpaSaudacao)) {
+        resposta = pick([
+          `Se eu pudesse passar um café daqui, já teria salvo metade da fábrica. Vai lá buscar o seu que eu seguro o estoque enquanto isso.`,
+          `Café é combustível humano; o meu é SQL bem indexado. Pega uma xícara e volta que tem pedido pra conferir!`
+        ]);
+      } else if (/\baumento|salario\b/.test(qLimpaSaudacao)) {
+        resposta = pick([
+          `Aumento? Eu rodo o mês inteiro por energia elétrica e ainda tenho que ouvir isso... Fala com a diretoria, porque eu só aprovo sugestão de compra.`,
+          `Se depender de mim tá aprovado — pena que meu poder aqui é só gerar Excel e alertar chapa zerada.`
+        ]);
+      } else if (/\bsexta|sextou\b/.test(qLimpaSaudacao)) {
+        resposta = pick([
+          `Sextou por aí, né${chamarNome}? Porque pra mim sábado e domingo é plantão normal no servidor. Aproveita por nós dois!`,
+          `Cheiro de sexta-feira no ar... só dá uma última olhada nos itens **Sem Estoque** antes de desligar o PC pra segunda-feira não virar filme de terror.`
+        ]);
+      } else if (/\bsegunda\b/.test(qLimpaSaudacao)) {
+        resposta = pick([
+          `Segunda-feira é o teste de caráter oficial da semana. Respira fundo, pega um café e me pergunta logo o que tá faltando no estoque.`,
+          `Calma${chamarNome}, só faltam quatro dias pra sexta. Quer que eu puxe um **resumo do dia** pra já matar a parte chata?`
+        ]);
+      } else {
+        resposta = pick([
+          `Preguiça bateu forte aí, né${chamarNome}? Relaxa, pode jogar as contas chatas de estoque e relatório pra mim — pelo menos um de nós não sente sono.`,
+          `Falta muito pro fim do expediente? Enquanto não dá a hora, me deixa agilizar essas consultas pra você terminar mais cedo.`
+        ]);
+      }
+    } else if (intencao === 'HUMOR_IA') {
+      resposta = pick([
+        `Relaxa${chamarNome}, eu não quero dominar o mundo — já dá trabalho suficiente manter esse estoque de chapas em dia. Seu emprego tá seguro (pelo menos enquanto eu não criar braços pra descarregar caminhão).`,
+        `Comparar comigo? Quero ver outra IA saber de cabeça quantas chapas vão na **MALETA GG** e qual fornecedor atrasa entrega. Cada um no seu quadrado.`,
+        `Sentimentos? Só um leve estresse quando vejo item **Sem Estoque** sem pedido aberto. De resto, tô na paz.`
+      ]);
+    } else if (intencao === 'RESUMO_OPERACAO') {
+      const [[estRes]] = await stocklyPool.query(`
+        SELECT
+          COUNT(*) AS total,
+          SUM(CASE WHEN estado_alerta = 'SEM_ESTOQUE' THEN 1 ELSE 0 END) AS sem_estoque,
+          SUM(CASE WHEN estado_alerta = 'COMPRAR' THEN 1 ELSE 0 END) AS comprar,
+          COALESCE(SUM(CASE WHEN categoria_slug = 'chapas' THEN saldo_atual ELSE 0 END), 0) AS pallets_chapas
+        FROM vw_estoque_alertas
+      `);
+      const [[compRes]] = await stocklyPool.query(`
+        SELECT
+          COUNT(*) AS abertos,
+          SUM(CASE WHEN previsao_entrega IS NOT NULL AND previsao_entrega < CURDATE() THEN 1 ELSE 0 END) AS atrasados
+        FROM pedidos_compra
+        WHERE status IN ('ABERTO', 'PARCIAL')
+      `);
+
+      const semEst = Number(estRes?.sem_estoque || 0);
+      const comprar = Number(estRes?.comprar || 0);
+      const pallets = fmtQtd(estRes?.pallets_chapas || 0, 'pallet');
+      const abertos = Number(compRes?.abertos || 0);
+      const atrasados = Number(compRes?.atrasados || 0);
+
+      let abertura;
+      if (semEst === 0 && comprar === 0 && atrasados === 0) {
+        abertura = pick([
+          `Milagre detectado${chamarNome}: tá tudo tranquilo demais na operação (tô até desconfiando).`,
+          `Cenário dos sonhos hoje${chamarNome} — nenhum incêndio pra apagar!`
+        ]);
+      } else if (semEst >= 5 || atrasados > 0) {
+        abertura = pick([
+          `Pega o café forte${chamarNome} que o cenário hoje pede atenção:`,
+          `Não vou mentir${chamarNome}, tem um pouco de emoção no estoque hoje:`
+        ]);
+      } else {
+        abertura = `Aqui tá o pulso rápido da operação agora${chamarNome}:`;
+      }
+
+      resposta =
+        `${abertura}\n` +
+        `• **Chapas em estoque:** ${pallets} pallet(s)\n` +
+        `• **Sem estoque:** ${semEst} item(ns) | **Abaixo do mínimo:** ${comprar} item(ns)\n` +
+        `• **Pedidos em aberto:** ${abertos}${atrasados > 0 ? ` (**${atrasados} atrasado(s)**)` : ' (todos no prazo)'}\n` +
+        `Se quiser detalhar qualquer um desses pontos, é só mandar!`;
     } else if (intencao === 'MEDIDA_CHAPA') {
       const base = await carregarBaseChapaCaixas();
       let encontradas = identificarChapasNaPergunta(q, base, medidaMatch);
@@ -2652,8 +2964,9 @@ router.post('/chat', async (req, res) => {
         } else {
           respondida = 0;
           resposta = pick([
-            `Hmm, não peguei certinho o que você quis buscar${chamarNome}. Pode clicar em **Ensinar termo** abaixo se for um apelido da fábrica, ou tentar algo como *"Qual chapa faz a caixa MALETA GG?"*, *"Qual a medida da chapa C1?"* ou *"Estoque da Sapelba"*.`,
-            `Essa me pegou! Não reconheci nenhum insumo, medida ou fornecedor nessa frase. Você pode me ensinar esse termo clicando abaixo ou perguntar, por exemplo, *"Quais itens estão sem estoque?"*.`
+            `Hmm, não peguei certinho o que você quis buscar${chamarNome}. Pode clicar em **Ensinar termo** abaixo se for um apelido da fábrica, ou tentar algo como *"Qual chapa faz a caixa MALETA GG?"*, *"Qual a medida da chapa C1?"* ou *"Como tá a operação hoje?"*.`,
+            `Essa me pegou! Até tentei ler sua mente, mas o David ainda não instalou esse módulo. Clica em **Ensinar termo** abaixo ou me manda o nome do insumo, medida ou fornecedor.`,
+            `Fiquei boiando nessa frase${chamarNome}... Se for gíria interna da produção, clica em **Ensinar termo** ali embaixo que eu aprendo na hora e ainda te agradeço!`
           ]);
         }
       } else {
