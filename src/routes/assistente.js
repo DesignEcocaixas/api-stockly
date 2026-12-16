@@ -201,6 +201,286 @@ function extrairMedida(texto) {
   };
 }
 
+function hojeBahiaPartes() {
+  const iso = new Intl.DateTimeFormat('en-CA', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    timeZone: 'America/Bahia'
+  }).format(new Date());
+  const [y, m, d] = iso.split('-').map(Number);
+  return { y, m, d, iso };
+}
+
+function criarDataUTC(y, m, d) {
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (
+    dt.getUTCFullYear() !== y ||
+    dt.getUTCMonth() !== m - 1 ||
+    dt.getUTCDate() !== d
+  ) {
+    return null;
+  }
+  return dt;
+}
+
+function somarDiasUTC(dt, dias) {
+  return new Date(dt.getTime() + dias * 86400000);
+}
+
+function fmtIsoUTC(dt) {
+  return dt.toISOString().slice(0, 10);
+}
+
+function fmtBrUTC(dt) {
+  const y = dt.getUTCFullYear();
+  const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(dt.getUTCDate()).padStart(2, '0');
+  return `${d}/${m}/${y}`;
+}
+
+function parseDataBRStr(dStr, mStr, yStr, anoRef) {
+  const d = Number(dStr);
+  const m = Number(mStr);
+  let y = yStr ? Number(yStr) : anoRef;
+  if (y < 100) y += 2000;
+  return criarDataUTC(y, m, d);
+}
+
+const MESES_PT = {
+  janeiro: 1,
+  fevereiro: 2,
+  marco: 3,
+  abril: 4,
+  maio: 5,
+  junho: 6,
+  julho: 7,
+  agosto: 8,
+  setembro: 9,
+  outubro: 10,
+  novembro: 11,
+  dezembro: 12
+};
+
+function extrairIntervaloDatas(textoNorm) {
+  const q = String(textoNorm || '');
+  const { y: anoAtual, m: mesAtual, d: diaAtual } = hojeBahiaPartes();
+  const hoje = criarDataUTC(anoAtual, mesAtual, diaAtual);
+
+  const porCriacao = /\b(feitos?|criad[oa]s?|emitid[oa]s?|lancad[oa]s?|realizad[oa]s?|comprad[oa]s?)\b/.test(q);
+  const campo = porCriacao ? 'data_pedido' : 'previsao_entrega';
+
+  // 1. Intervalo explícito: "de 16/12 a 20/12", "entre 16/12 e 07/01", "16/12 até 20/12"
+  const mRange = q.match(
+    /\b(?:de|entre|do\s+dia)?\s*(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\s*(?:a|ate|e|-)\s*(?:o\s+dia\s+|dia\s+)?(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b/
+  );
+  if (mRange) {
+    const [, d1, m1, y1, d2, m2, y2] = mRange;
+    const dt1 = parseDataBRStr(d1, m1, y1, anoAtual);
+    let dt2 = parseDataBRStr(d2, m2, y2 || y1, anoAtual);
+    if (dt1 && dt2) {
+      if (!y2 && dt2 < dt1) {
+        dt2 = criarDataUTC(dt1.getUTCFullYear() + 1, dt2.getUTCMonth() + 1, dt2.getUTCDate());
+      }
+      return {
+        inicio: fmtIsoUTC(dt1),
+        fim: fmtIsoUTC(dt2),
+        label: `${fmtBrUTC(dt1)} a ${fmtBrUTC(dt2)}`,
+        campo
+      };
+    }
+  }
+
+  // 2. "até (o dia) DD/MM(/YYYY)" / "antes de DD/MM"
+  const mAte = q.match(
+    /\b(?:ate|antes\s+de|antes\s+do\s+dia)\s+(?:o\s+dia\s+|dia\s+)?(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b/
+  );
+  if (mAte) {
+    const [, d2, m2, y2] = mAte;
+    let dt2 = parseDataBRStr(d2, m2, y2, anoAtual);
+    if (dt2) {
+      if (!y2 && dt2 < hoje && (hoje - dt2) / 86400000 > 180) {
+        dt2 = criarDataUTC(anoAtual + 1, dt2.getUTCMonth() + 1, dt2.getUTCDate());
+      }
+      return {
+        inicio: null,
+        fim: fmtIsoUTC(dt2),
+        label: `até ${fmtBrUTC(dt2)}`,
+        campo
+      };
+    }
+  }
+
+  // 3. "a partir de / depois de / desde DD/MM(/YYYY)"
+  const mDepois = q.match(
+    /\b(?:a\s+partir\s+de|a\s+partir\s+do\s+dia|depois\s+de|depois\s+do\s+dia|desde)\s+(?:o\s+dia\s+|dia\s+)?(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b/
+  );
+  if (mDepois) {
+    const [, d1, m1, y1] = mDepois;
+    const dt1 = parseDataBRStr(d1, m1, y1, anoAtual);
+    if (dt1) {
+      return {
+        inicio: fmtIsoUTC(dt1),
+        fim: null,
+        label: `a partir de ${fmtBrUTC(dt1)}`,
+        campo
+      };
+    }
+  }
+
+  // 4. Data única: "dia 18/12", "para 18/12", "no dia 18/12/2026"
+  const mDia = q.match(
+    /\b(?:para\s+o\s+dia|para\s+dia|para|pra|no\s+dia|do\s+dia|dia|em)\s+(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b/
+  );
+  if (mDia) {
+    const [, d1, m1, y1] = mDia;
+    const dt1 = parseDataBRStr(d1, m1, y1, anoAtual);
+    if (dt1) {
+      const iso = fmtIsoUTC(dt1);
+      return {
+        inicio: iso,
+        fim: iso,
+        label: `dia ${fmtBrUTC(dt1)}`,
+        campo
+      };
+    }
+  }
+
+  // 5. Dias relativos: hoje, amanhã, ontem
+  if (/\bhoje\b/.test(q)) {
+    const iso = fmtIsoUTC(hoje);
+    return { inicio: iso, fim: iso, label: `hoje (${fmtBrUTC(hoje)})`, campo };
+  }
+  if (/\bamanha\b/.test(q)) {
+    const dt = somarDiasUTC(hoje, 1);
+    const iso = fmtIsoUTC(dt);
+    return { inicio: iso, fim: iso, label: `amanhã (${fmtBrUTC(dt)})`, campo };
+  }
+  if (/\bontem\b/.test(q)) {
+    const dt = somarDiasUTC(hoje, -1);
+    const iso = fmtIsoUTC(dt);
+    return { inicio: iso, fim: iso, label: `ontem (${fmtBrUTC(dt)})`, campo };
+  }
+
+  // 6. "próximos X dias" / "últimos X dias"
+  const mProxDias = q.match(/\b(?:nos\s+)?proximos?\s+(\d{1,3})\s+dias?\b/);
+  if (mProxDias) {
+    const n = Number(mProxDias[1]);
+    const dt2 = somarDiasUTC(hoje, n);
+    return {
+      inicio: fmtIsoUTC(hoje),
+      fim: fmtIsoUTC(dt2),
+      label: `próximos ${n} dias (${fmtBrUTC(hoje)} a ${fmtBrUTC(dt2)})`,
+      campo
+    };
+  }
+
+  const mUltDias = q.match(/\b(?:nos\s+)?ultimos?\s+(\d{1,3})\s+dias?\b/);
+  if (mUltDias) {
+    const n = Number(mUltDias[1]);
+    const dt1 = somarDiasUTC(hoje, -n);
+    return {
+      inicio: fmtIsoUTC(dt1),
+      fim: fmtIsoUTC(hoje),
+      label: `últimos ${n} dias (${fmtBrUTC(dt1)} a ${fmtBrUTC(hoje)})`,
+      campo
+    };
+  }
+
+  // 7. Semanas (Segunda a Domingo no padrão PT-BR)
+  const diaSem = hoje.getUTCDay(); // 0 = Dom, 1 = Seg ... 6 = Sáb
+  const diffSeg = diaSem === 0 ? -6 : 1 - diaSem;
+  const segundaAtual = somarDiasUTC(hoje, diffSeg);
+  const domingoAtual = somarDiasUTC(segundaAtual, 6);
+
+  if (/\b(?:proxima\s+semana|semana\s+que\s+vem|semana\s+seguinte)\b/.test(q)) {
+    const seg = somarDiasUTC(segundaAtual, 7);
+    const dom = somarDiasUTC(domingoAtual, 7);
+    return {
+      inicio: fmtIsoUTC(seg),
+      fim: fmtIsoUTC(dom),
+      label: `próxima semana (${fmtBrUTC(seg)} a ${fmtBrUTC(dom)})`,
+      campo
+    };
+  }
+
+  if (/\b(?:semana\s+passada|ultima\s+semana)\b/.test(q)) {
+    const seg = somarDiasUTC(segundaAtual, -7);
+    const dom = somarDiasUTC(domingoAtual, -7);
+    return {
+      inicio: fmtIsoUTC(seg),
+      fim: fmtIsoUTC(dom),
+      label: `semana passada (${fmtBrUTC(seg)} a ${fmtBrUTC(dom)})`,
+      campo
+    };
+  }
+
+  if (/\b(?:[dn]?essa|[dn]?esta|na|da|para\s+a|pra)\s+semana\b|\bsemana\s+atual\b/.test(q)) {
+    return {
+      inicio: fmtIsoUTC(segundaAtual),
+      fim: fmtIsoUTC(domingoAtual),
+      label: `essa semana (${fmtBrUTC(segundaAtual)} a ${fmtBrUTC(domingoAtual)})`,
+      campo
+    };
+  }
+
+  // 8. Meses relativos
+  if (/\b(?:proximo\s+mes|mes\s+que\s+vem|mes\s+seguinte)\b/.test(q)) {
+    const ini = criarDataUTC(anoAtual, mesAtual + 1, 1);
+    const fim = criarDataUTC(anoAtual, mesAtual + 2, 0);
+    return {
+      inicio: fmtIsoUTC(ini),
+      fim: fmtIsoUTC(fim),
+      label: `próximo mês (${fmtBrUTC(ini)} a ${fmtBrUTC(fim)})`,
+      campo
+    };
+  }
+
+  if (/\b(?:mes\s+passado|ultimo\s+mes)\b/.test(q)) {
+    const ini = criarDataUTC(anoAtual, mesAtual - 1, 1);
+    const fim = criarDataUTC(anoAtual, mesAtual, 0);
+    return {
+      inicio: fmtIsoUTC(ini),
+      fim: fmtIsoUTC(fim),
+      label: `mês passado (${fmtBrUTC(ini)} a ${fmtBrUTC(fim)})`,
+      campo
+    };
+  }
+
+  if (/\b(?:[dn]?esse|[dn]?este|no|do|para\s+o|pro)\s+mes\b|\bmes\s+atual\b/.test(q)) {
+    const ini = criarDataUTC(anoAtual, mesAtual, 1);
+    const fim = criarDataUTC(anoAtual, mesAtual + 1, 0);
+    return {
+      inicio: fmtIsoUTC(ini),
+      fim: fmtIsoUTC(fim),
+      label: `esse mês (${fmtBrUTC(ini)} a ${fmtBrUTC(fim)})`,
+      campo
+    };
+  }
+
+  // 9. Mês por extenso: "em janeiro", "para dezembro", "janeiro de 2027"
+  const mMesNome = q.match(
+    /\b(?:em|de|do\s+mes\s+de|mes\s+de|para|pra)?\s*(janeiro|fevereiro|marco|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro)(?:\s+(?:de\s+)?(\d{4}))?\b/
+  );
+  if (mMesNome) {
+    const mesNum = MESES_PT[mMesNome[1]];
+    let anoAlvo = mMesNome[2] ? Number(mMesNome[2]) : anoAtual;
+    if (!mMesNome[2] && !porCriacao && mesNum < mesAtual) {
+      anoAlvo += 1;
+    }
+    const ini = criarDataUTC(anoAlvo, mesNum, 1);
+    const fim = criarDataUTC(anoAlvo, mesNum + 1, 0);
+    return {
+      inicio: fmtIsoUTC(ini),
+      fim: fmtIsoUTC(fim),
+      label: `${mMesNome[1]} de ${anoAlvo} (${fmtBrUTC(ini)} a ${fmtBrUTC(fim)})`,
+      campo
+    };
+  }
+
+  return null;
+}
+
 function bateTermoExato(textoNorm, termoNorm) {
   if (!textoNorm || !termoNorm) return false;
   if (textoNorm === termoNorm) return true;
@@ -387,7 +667,7 @@ async function buscarContextoRecente(usuarioId, minutos = 15) {
       const ent = parseJsonSafe(r.entidades_json, null);
       if (
         ent &&
-        (ent.chapa || ent.caixa || ent.modelo || ent.medida || ent.fornecedor || ent.categoria || ent.chapas_encontradas?.length)
+        (ent.faca || ent.facas_encontradas?.length || ent.chapa || ent.caixa || ent.modelo || ent.medida || ent.fornecedor || ent.categoria || ent.chapas_encontradas?.length)
       ) {
         return {
           logId: r.id,
@@ -834,6 +1114,275 @@ async function buscarModeloNoCatalogoEcoflow(perguntaOriginal, perguntaNorm, bas
   }
 }
 
+function montarUrlFotoFaca(fotoRaw) {
+  const raw = String(fotoRaw || '').trim();
+  if (!raw) return null;
+  if (/^(https?:\/\/|data:image\/)/i.test(raw)) return raw;
+
+  const base = String(process.env.ECOFLOW_PUBLIC_URL || 'https://ecoflow.seteumdev.com.br')
+    .trim()
+    .replace(/\/+$/, '');
+  const limpo = raw
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '')
+    .replace(/^public\//i, '');
+
+  if (/^uploads\//i.test(limpo)) return `${base}/${limpo}`;
+  if (/^facas\//i.test(limpo)) return `${base}/uploads/${limpo}`;
+  return `${base}/uploads/facas/${limpo}`;
+}
+
+const VALORES_VAZIOS_FACA = new Set([
+  '', '-', '--', 'n/a', 'na', 'null', 'none', 'nenhum', 'nenhuma',
+  'nao informado', 'nao informada', 'sem informacao', 'a definir', 'indefinido'
+]);
+
+function limparCampoFaca(val) {
+  const s = String(val ?? '').trim();
+  if (!s) return '';
+  return VALORES_VAZIOS_FACA.has(normalizar(s)) ? '' : s;
+}
+
+function parseChapasUtilizadasFaca(raw) {
+  if (raw === null || raw === undefined) return [];
+  let val = raw;
+
+  if (typeof raw === 'string') {
+    const s = limparCampoFaca(raw);
+    if (!s) return [];
+    if (s.startsWith('[') || s.startsWith('{')) {
+      try {
+        val = JSON.parse(s);
+      } catch {
+        val = splitModelosLista(s);
+      }
+    } else {
+      val = splitModelosLista(s);
+    }
+  }
+
+  if (val && !Array.isArray(val) && typeof val === 'object') {
+    val = [val];
+  }
+  if (!Array.isArray(val)) {
+    const str = limparCampoFaca(val);
+    return str ? [str] : [];
+  }
+
+  const out = [];
+  for (const item of val) {
+    if (typeof item === 'string') {
+      const limpo = limparCampoFaca(item);
+      if (limpo) out.push(limpo);
+    } else if (item && typeof item === 'object') {
+      const principal = limparCampoFaca(
+        item.chapa || item.nome || item.modelo || item.tamanho || item.codigo || item.descricao || item.label
+      );
+      const medida = limparCampoFaca(item.medida || item.dimensao);
+      const material = limparCampoFaca(item.material || item.qualidade);
+      const obs = limparCampoFaca(item.observacao || item.obs);
+      const partes = [principal, medida, material, obs].filter(Boolean);
+
+      if (partes.length) {
+        out.push(partes.join(' — '));
+      } else {
+        // Fallback caso o JSON use chaves customizadas
+        const vals = Object.values(item).map(limparCampoFaca).filter(Boolean);
+        if (vals.length) out.push(vals.join(' — '));
+      }
+    }
+  }
+  return Array.from(new Set(out));
+}
+
+function formatarCategoriaFaca(cat) {
+  const n = normalizar(cat);
+  if (n === 'plana') return 'Plana';
+  if (n === 'rotativa') return 'Rotativa';
+  return limparCampoFaca(cat) || '-';
+}
+
+function rotuloFaca(f) {
+  const partes = [f.modelo, f.tamanho_referencia, f.versao]
+    .map(limparCampoFaca)
+    .filter(Boolean);
+  const unicas = [];
+  for (const p of partes) {
+    if (!unicas.some(u => normalizar(u).includes(normalizar(p)))) {
+      unicas.push(p);
+    }
+  }
+  return unicas.join(' ') || `Faca #${f.id}`;
+}
+
+async function carregarFacasEcoflow() {
+  try {
+    const [rows] = await ecoflowPool.query(`
+      SELECT id, categoria, modelo, tamanho_referencia, medida, versao,
+             componente, configuracao, utilizacao, chapas_utilizadas, foto
+      FROM facas
+      ORDER BY modelo ASC, tamanho_referencia ASC, id ASC
+    `);
+
+    return (rows || []).map(r => {
+      const limpa = {
+        ...r,
+        modelo: limparCampoFaca(r.modelo),
+        tamanho_referencia: limparCampoFaca(r.tamanho_referencia),
+        medida: limparCampoFaca(r.medida),
+        versao: limparCampoFaca(r.versao),
+        componente: limparCampoFaca(r.componente),
+        configuracao: limparCampoFaca(r.configuracao),
+        utilizacao: limparCampoFaca(r.utilizacao)
+      };
+      const chapasLista = parseChapasUtilizadasFaca(r.chapas_utilizadas);
+      const nomeExibicao = rotuloFaca(limpa);
+      const textoBusca = normBusca([
+        limpa.modelo,
+        limpa.tamanho_referencia,
+        limpa.medida,
+        limpa.versao,
+        limpa.componente,
+        limpa.configuracao,
+        limpa.utilizacao,
+        chapasLista.join(' ')
+      ].filter(Boolean).join(' '));
+
+      return {
+        ...limpa,
+        categoriaFmt: formatarCategoriaFaca(r.categoria),
+        categoriaNorm: normalizar(r.categoria),
+        chapasLista,
+        fotoUrl: montarUrlFotoFaca(r.foto),
+        nomeExibicao,
+        textoBusca
+      };
+    });
+  } catch (err) {
+    console.warn('Assistente: aviso ao consultar tabela facas do Ecoflow:', err.message);
+    return [];
+  }
+}
+
+const STOPWORDS_FACA = new Set([
+  ...STOPWORDS_APRENDIZADO,
+  'faca', 'facas', 'plana', 'planas', 'rotativa', 'rotativas', 'tipo', 'categoria',
+  'chapa', 'chapas', 'utiliza', 'utilizam', 'utilizada', 'utilizadas', 'usa', 'usam', 'usar',
+  'qual', 'quais', 'quanto', 'quantas', 'quantos', 'medida', 'medidas', 'tamanho', 'referencia',
+  'versao', 'versoes', 'componente', 'componentes', 'configuracao', 'configuracoes', 'utilizacao',
+  'foto', 'fotos', 'imagem', 'imagens', 'mostra', 'mostrar', 'ver', 'exibe', 'exibir', 'tem', 'temos',
+  'todas', 'todos', 'lista', 'listar', 'relatorio', 'excel', 'pdf', 'planilha', 'cadastrada', 'cadastradas',
+  'dela', 'dele', 'delas', 'deles', 'essa', 'esse', 'esta', 'este', 'ela', 'ele', 'ou', 'e', 'eh',
+  'ecoflow', 'stockly', 'faz', 'fazem', 'roda', 'rodam', 'corte', 'molde'
+]);
+
+function buscarFacasNaPergunta(perguntaOriginal, qExpandida, facas = [], opcoes = {}) {
+  const { categoriaFiltro = null, medidaMatch = null, buscaPorChapa = false } = opcoes;
+  let pool = facas;
+
+  if (categoriaFiltro) {
+    pool = pool.filter(f => f.categoriaNorm === categoriaFiltro);
+  }
+
+  const qNorm = normBusca(perguntaOriginal);
+  const qExpNorm = normBusca(qExpandida);
+
+  const limparTokens = (txt) =>
+    Array.from(
+      new Set(
+        txt
+          .replace(/[?!.,;:()[\]{}"'`]+/g, ' ')
+          .split(/\s+/)
+          .filter(t => t.length >= 2 && !STOPWORDS_FACA.has(t))
+      )
+    );
+
+  const tokens = limparTokens(qNorm);
+  const codigos = extrairCodigosNumericos(qNorm);
+
+  // Busca reversa explícita: "Quais facas usam a chapa X?"
+  if (buscaPorChapa && (tokens.length || medidaMatch)) {
+    const porChapa = pool.filter(f => {
+      if (!f.chapasLista.length) return false;
+      const chapasNorm = normChapa(f.chapasLista.join(' '));
+      if (medidaMatch && (bateValorChapa(chapasNorm, [medidaMatch.direta, medidaMatch.invertida]))) {
+        return true;
+      }
+      if (codigos.length && !codigos.every(c => bateTermoExato(chapasNorm, c))) {
+        return false;
+      }
+      return tokens.some(t => bateTermoExato(chapasNorm, t) || (t.length >= 4 && chapasNorm.includes(t)));
+    });
+    if (porChapa.length) return porChapa;
+  }
+
+  // Sem tokens específicos (ex.: "Quais facas são rotativas?" ou "Listar facas")
+  if (!tokens.length && !medidaMatch) {
+    return pool;
+  }
+
+  const pontuadas = [];
+  for (const f of pool) {
+    let score = 0;
+    const modNorm = normBusca(f.modelo || '');
+    const tamNorm = normBusca(f.tamanho_referencia || '');
+    const medNorm = normChapa(f.medida || '');
+    const verNorm = normBusca(f.versao || '');
+    const compNorm = normBusca(f.componente || '');
+    const confNorm = normBusca(f.configuracao || '');
+    const utilNorm = normBusca(f.utilizacao || '');
+    const chapasNorm = normChapa(f.chapasLista.join(' '));
+    const tudoNorm = `${modNorm} ${tamNorm} ${medNorm} ${verNorm} ${compNorm} ${confNorm} ${utilNorm} ${chapasNorm}`;
+
+    // Exige que os códigos numéricos/alfanuméricos da pergunta (ex.: n35, n30, c1) batam na faca
+    if (codigos.length && !medidaMatch) {
+      const bateTodosCodigos = codigos.every(c =>
+        bateTermoExato(tudoNorm, c) ||
+        bateTermoExato(normChapa(tudoNorm), c)
+      );
+      if (!bateTodosCodigos) continue;
+    }
+
+    if (medidaMatch && medNorm && bateValorChapa(medNorm, [medidaMatch.direta, medidaMatch.invertida])) {
+      score += 140;
+    }
+    if (tamNorm && (bateTermoExato(qNorm, tamNorm) || bateTermoExato(qExpNorm, tamNorm))) {
+      score += 120 + tamNorm.length;
+    }
+    if (modNorm && (bateTermoExato(qNorm, modNorm) || bateTermoExato(qExpNorm, modNorm))) {
+      score += 100 + modNorm.length;
+    }
+
+    let acertos = 0;
+    for (const t of tokens) {
+      if (bateTermoExato(tamNorm, t)) { score += 45; acertos++; }
+      else if (bateTermoExato(modNorm, t)) { score += 35; acertos++; }
+      else if (bateTermoExato(verNorm, t) || bateTermoExato(compNorm, t) || bateTermoExato(confNorm, t) || bateTermoExato(utilNorm, t)) {
+        score += 25; acertos++;
+      } else if (bateTermoExato(chapasNorm, t)) {
+        score += 20; acertos++;
+      } else if (t.length >= 4 && tudoNorm.includes(t)) {
+        score += 15; acertos++;
+      }
+    }
+
+    const cobertura = tokens.length ? acertos / tokens.length : 0;
+    if (score >= 45 || (tokens.length > 0 && cobertura >= 0.65)) {
+      pontuadas.push({ score: score + cobertura * 50, faca: f });
+    }
+  }
+
+  if (!pontuadas.length) return [];
+
+  pontuadas.sort((a, b) => b.score - a.score);
+  const maxScore = pontuadas[0].score;
+
+  // Mantém apenas as facas realmente empatadas/relevantes (ex.: várias versões da mesma N35)
+  return pontuadas
+    .filter(p => p.score >= maxScore * 0.72)
+    .map(p => p.faca);
+}
+
 const SINONIMOS_COLUNAS = {
   'qualidade': 'material',
   'nome material': 'modelo',
@@ -1226,6 +1775,24 @@ router.get('/frases-placeholder', async (req, res) => {
         SELECT nome FROM fornecedores WHERE ativo = 1 ORDER BY RAND() LIMIT 2
       `);
       forns.forEach(f => addFrase(`Qual o padrão de prazo da ${f.nome}?`));
+    } catch {}
+
+    // 4. Exemplos dinâmicos com facas reais do Ecoflow
+    try {
+      const [facasRand] = await ecoflowPool.query(`
+        SELECT modelo, tamanho_referencia
+        FROM facas
+        WHERE modelo IS NOT NULL OR tamanho_referencia IS NOT NULL
+        ORDER BY RAND()
+        LIMIT 3
+      `);
+      for (const f of facasRand) {
+        const ref = String(f.tamanho_referencia || f.modelo || '').trim();
+        if (ref) {
+          addFrase(`A faca ${ref} é plana ou rotativa?`);
+          addFrase(`A faca ${ref} utiliza quais chapas?`);
+        }
+      }
     } catch {}
 
     // Embaralha tudo no servidor
@@ -1749,7 +2316,8 @@ router.post('/chat', async (req, res) => {
     const querPdf = /\b(pdf)\b/.test(q);
     const formatoSolicitado = querExcel ? 'excel' : (querPdf ? 'pdf' : null);
     const querEstoqueGeral =
-      /\b(geral|todo|todos|tudo|completo|completa|relatorio)\b/.test(q) &&
+      !/\bpedidos?\b/.test(q) &&
+      /\b(geral|todo|todos|tudo|completo|completa)\b/.test(q) &&
       /\b(estoque|insumos|itens|chapas|relatorio|planilha|pdf|excel)\b/.test(q);
 
     const [fornecedores] = await stocklyPool.query('SELECT id, nome FROM fornecedores WHERE ativo = 1');
@@ -1761,6 +2329,7 @@ router.post('/chat', async (req, res) => {
 
     let fornecedorMatch = fornecedores.find(f => q.includes(normalizar(f.nome))) || null;
     let medidaMatch = extrairMedida(q);
+    let periodoMatch = extrairIntervaloDatas(q);
     let materialMatch = /\bbranc[ao]s?\b/.test(q) ? 'BRANCO' : /\bpard[ao]s?\b/.test(q) ? 'PARDO' : null;
 
     const modelosOrdenados = insumos
@@ -1787,7 +2356,7 @@ router.post('/chat', async (req, res) => {
     // Ex.: usuário pergunta "Gera um Excel disso" ou "Manda em PDF" logo após uma consulta
     let perguntaBaseBusca = perguntaOriginal;
     let expandiuContextoExportacao = false;
-    const semNovoAssunto = !fornecedorMatch && !medidaMatch && !modeloMatch && !materialMatch && !categoriaMatch;
+    const semNovoAssunto = !fornecedorMatch && !medidaMatch && !modeloMatch && !materialMatch && !categoriaMatch && !periodoMatch;
     if (
       ctxRecente?.pergunta &&
       semNovoAssunto &&
@@ -1799,6 +2368,7 @@ router.post('/chat', async (req, res) => {
       q = `${normalizar(ctxRecente.pergunta)} ${q}`.trim();
       fornecedorMatch = fornecedores.find(f => q.includes(normalizar(f.nome))) || null;
       medidaMatch = extrairMedida(q);
+      periodoMatch = extrairIntervaloDatas(q) || ctxEnt.periodo_obj || null;
       materialMatch = /\bbranc[ao]s?\b/.test(q) ? 'BRANCO' : /\bpard[ao]s?\b/.test(q) ? 'PARDO' : null;
       modeloMatch = modelosOrdenados.find(m => bateTermoExato(normBusca(q), normBusca(m))) || null;
       categoriaMatch = categorias.find(c =>
@@ -1814,12 +2384,16 @@ router.post('/chat', async (req, res) => {
     const entidades = {
       fornecedor: fornecedorMatch?.nome || null,
       medida: medidaMatch?.direta || null,
+      periodo: periodoMatch?.label || null,
+      periodo_obj: periodoMatch || null,
       modelo: modeloMatch,
       material: materialMatch,
       categoria: categoriaMatch?.nome || null,
       chapa: null,
       caixa: null,
       chapas_encontradas: [],
+      faca: null,
+      facas_encontradas: [],
       formato_solicitado: formatoSolicitado,
       usou_contexto: expandiuContextoExportacao
     };
@@ -1827,7 +2401,7 @@ router.post('/chat', async (req, res) => {
     const nomeUser = primeiroNome(req.user);
     const chamarNome = nomeUser && Math.random() < 0.45 ? `, ${nomeUser}` : '';
     const mencionaEstoque = /\b(estoque|saldo|pallet|pallets|palete|paletes)\b/.test(q);
-    const mencionaPedido = /\b(pedido|pedidos|chegando|transito|aberto|abertos|entrega|entregas|comprei)\b/.test(q);
+    const mencionaPedido = /\b(pedido|pedidos|chegando|transito|aberto|abertos|entrega|entregas|comprei|atrasad[oa]s?|em\s+atraso)\b/.test(q);
     const mencionaSemEstoque = /\b(sem estoque|zerado|zerados|faltando|acabou)\b/.test(q);
     const modExato = modeloMatch && bateValorChapa(q, [modeloMatch]) ? modeloMatch : null;
 
@@ -1893,6 +2467,25 @@ router.post('/chat', async (req, res) => {
     const ehAjuda =
       semEntidades &&
       /\b(ajuda|ajudar|o que voce faz|como funciona|o que posso perguntar|comandos|menu)\b/.test(qLimpaSaudacao);
+
+    // 0) Perguntas sobre FACAS (tabela facas do Ecoflow)
+    const mencionaFaca = /\b(faca|facas|plana|planas|rotativa|rotativas)\b/.test(q);
+    const perguntaContinuaFaca =
+      Boolean(ctxRecente) &&
+      (ctxRecente.intencao === 'CONSULTA_FACA' || Boolean(ctxEnt.faca) || Boolean(ctxEnt.facas_encontradas?.length)) &&
+      (
+        temReferenciaAnterior ||
+        /\b(foto|fotos|imagem|imagens|chapas?|plana|rotativa|medida|tamanho|versao|componente|configuracao|utilizacao)\b/.test(q)
+      ) &&
+      !fornecedorMatch &&
+      !mencionaEstoque &&
+      !mencionaPedido;
+
+    const perguntaFaca =
+      !mencionaEstoque &&
+      !mencionaPedido &&
+      !mencionaSemEstoque &&
+      (mencionaFaca || perguntaContinuaFaca);
 
     // 1) "Qual a medida da chapa X?" / "Quanto mede a chapa X?" / "Qual a medida delas?"
     const perguntaMedidaChapa =
@@ -1984,6 +2577,8 @@ router.post('/chat', async (req, res) => {
       intencao = 'AGRADECIMENTO';
     } else if (ehAjuda) {
       intencao = 'AJUDA';
+    } else if (perguntaFaca) {
+      intencao = 'CONSULTA_FACA';
     } else if (perguntaMedidaChapa) {
       intencao = 'MEDIDA_CHAPA';
     } else if (perguntaQuantasChapasCaixa) {
@@ -2084,6 +2679,8 @@ router.post('/chat', async (req, res) => {
     let resposta = '';
     let tabela = null;
     let relatorio = null;
+    let imagens = [];
+    let fichasFacas = [];
     let acoes = [];
     let respondida = 1;
     let podeEnsinarChapa = false;
@@ -2257,7 +2854,311 @@ router.post('/chat', async (req, res) => {
         `• **Sem estoque:** ${semEst} item(ns) | **Abaixo do mínimo:** ${comprar} item(ns)\n` +
         `• **Pedidos em aberto:** ${abertos}${atrasados > 0 ? ` (**${atrasados} atrasado(s)**)` : ' (todos no prazo)'}\n` +
         `Se quiser detalhar qualquer um desses pontos, é só mandar!`;
-    } else if (intencao === 'MEDIDA_CHAPA') {
+    } else if (intencao === 'CONSULTA_FACA') {
+      const facas = await carregarFacasEcoflow();
+
+      if (!facas.length) {
+        respondida = 0;
+        resposta = 'Não encontrei facas cadastradas na tabela `facas` do Ecoflow no momento.';
+      } else {
+        const pedeTipo = /\b(plana|planas|rotativa|rotativas|tipo|categoria)\b/.test(q);
+        const perguntaOuPlanaRotativa = /\bplana\b/.test(q) && /\brotativa\b/.test(q);
+        const catFiltro = perguntaOuPlanaRotativa
+          ? null
+          : (/\bplanas?\b/.test(q) ? 'plana' : (/\brotativas?\b/.test(q) ? 'rotativa' : null));
+
+        const pedeChapas = /\b(chapa|chapas)\b/.test(q);
+        const pedeFoto = /\b(foto|fotos|imagem|imagens|visual|desenho|mostra|mostrar|exibir|exibe)\b/.test(q);
+        const pedeMedida = /\b(medida|medidas|dimensao|dimensoes|tamanho|referencia)\b/.test(q);
+        const pedeVersao = /\b(versao|versoes)\b/.test(q);
+        const pedeComponente = /\b(componente|componentes)\b/.test(q);
+        const pedeConfiguracao = /\b(configuracao|configuracoes|conjugada|separada)\b/.test(q);
+        const pedeUtilizacao = /\b(utilizacao|para que serve|serve para|aplicacao)\b/.test(q);
+        const pedeContagem = /\b(quantas?\s+facas?|total\s+de\s+facas?)\b/.test(q);
+        const buscaReversaPorChapa =
+          pedeChapas &&
+          /\b(?:quais?|qual)\s+facas?\b/.test(q) &&
+          /\b(usa|usam|utiliza|utilizam|roda|rodam|na\s+chapa|com\s+a\s+chapa)\b/.test(q);
+
+        let encontradas = buscarFacasNaPergunta(perguntaBaseBusca, q, facas, {
+          categoriaFiltro: catFiltro,
+          medidaMatch,
+          buscaPorChapa: buscaReversaPorChapa
+        });
+
+        // Se for pergunta de continuação (ex.: "e quais chapas ela usa?", "mostra a foto dela")
+        if ((!encontradas.length || (encontradas.length === facas.length && !pedeContagem && !catFiltro)) && perguntaContinuaFaca) {
+          const idsCtx = Array.isArray(ctxEnt.facas_encontradas) ? ctxEnt.facas_encontradas : [];
+          if (idsCtx.length) {
+            const setIds = new Set(idsCtx.map(Number));
+            const doCtx = facas.filter(f => setIds.has(Number(f.id)));
+            if (doCtx.length) {
+              encontradas = doCtx;
+              entidades.usou_contexto = true;
+            }
+          }
+        }
+
+        const ehListagemGeral =
+          (pedeContagem || /\b(todas|listar|lista|quais\s+facas|relatorio|planilha|excel|pdf)\b/.test(q)) &&
+          (encontradas.length === facas.length || Boolean(catFiltro));
+
+        if (!encontradas.length) {
+          respondida = 0;
+          resposta = pick([
+            `Procurei na base de **facas** do Ecoflow, mas não achei nenhuma faca batendo com essa busca${chamarNome}. Tenta mandar o modelo ou tamanho (ex.: *"A faca N35 é plana ou rotativa?"* ou *"A faca N30 utiliza quais chapas?"*).`,
+            `Não encontrei essa faca no cadastro do Ecoflow. Confere o código/modelo ou pergunta *"Quais facas são rotativas?"* pra ver a lista.`
+          ]);
+        } else if (ehListagemGeral && encontradas.length > 4) {
+          const totalPlanas = encontradas.filter(f => f.categoriaNorm === 'plana').length;
+          const totalRotativas = encontradas.filter(f => f.categoriaNorm === 'rotativa').length;
+          const comFoto = encontradas.filter(f => f.fotoUrl).length;
+
+          if (catFiltro) {
+            resposta = `Encontrei **${encontradas.length} faca(s) ${catFiltro === 'plana' ? 'plana(s)' : 'rotativa(s)'}** cadastradas no Ecoflow (${comFoto} com foto).`;
+          } else {
+            resposta = `No cadastro do Ecoflow temos **${encontradas.length} faca(s)** no total — sendo **${totalPlanas} plana(s)** e **${totalRotativas} rotativa(s)** (${comFoto} com imagem).`;
+          }
+          if (encontradas.length > 20) {
+            resposta += ` Mostrei as 20 primeiras aqui — pra ver tudo completo, baixa em **Excel** ou **PDF** logo abaixo.`;
+          }
+
+          entidades.facas_encontradas = encontradas.slice(0, 10).map(f => f.id);
+
+          const colunasRel = [
+            'ID', 'Categoria', 'Modelo', 'Tam. Referência', 'Medida',
+            'Versão', 'Componente', 'Configuração', 'Utilização', 'Chapas Utilizadas'
+          ];
+          const linhasRel = encontradas.map(f => [
+            String(f.id),
+            f.categoriaFmt,
+            f.modelo || '-',
+            f.tamanho_referencia || '-',
+            f.medida || '-',
+            f.versao || '-',
+            f.componente || '-',
+            f.configuracao || '-',
+            f.utilizacao || '-',
+            f.chapasLista.length ? f.chapasLista.join(', ') : '-'
+          ]);
+
+          tabela = {
+            colunas: ['Modelo', 'Tam./Ref.', 'Tipo', 'Medida', 'Chapas'],
+            linhas: encontradas.slice(0, 20).map(f => [
+              f.modelo || '-',
+              f.tamanho_referencia || '-',
+              f.categoriaFmt,
+              f.medida || '-',
+              f.chapasLista.length ? f.chapasLista.join(', ') : '-'
+            ])
+          };
+
+          relatorio = {
+            titulo: catFiltro
+              ? `Catálogo de Facas ${catFiltro === 'plana' ? 'Planas' : 'Rotativas'} (Ecoflow)`
+              : 'Catálogo Geral de Facas (Ecoflow)',
+            subtitulo: `Consulta: "${perguntaOriginal}"`,
+            resumo: limparMarkdown(resposta),
+            colunas: colunasRel,
+            linhas: linhasRel
+          };
+        } else if (encontradas.length === 1) {
+          const f = encontradas[0];
+          const montarFichaFacaObj = (item) => ({
+            id: item.id,
+            titulo: item.nomeExibicao,
+            categoria: item.categoriaFmt && item.categoriaFmt !== '-' ? item.categoriaFmt : 'Não informado',
+            categoria_norm: item.categoriaNorm || '',
+            modelo: item.modelo || 'Não informado',
+            tamanho_referencia: item.tamanho_referencia || 'Não informado',
+            medida: item.medida || 'Não informado',
+            versao: item.versao || 'Não informado',
+            componente: item.componente || 'Não informado',
+            configuracao: item.configuracao || 'Não informado',
+            utilizacao: item.utilizacao || 'Não informado',
+            chapas_utilizadas: item.chapasLista || [],
+            foto_url: item.fotoUrl || null
+          });
+          entidades.faca = f.nomeExibicao;
+          entidades.facas_encontradas = [f.id];
+          if (f.medida) entidades.medida = f.medida;
+          if (f.chapasLista.length) entidades.chapas_encontradas = f.chapasLista.slice(0, 5);
+
+          const chapasFmt = f.chapasLista.length
+            ? f.chapasLista.map(c => `**${c}**`).join(', ')
+            : 'nenhuma chapa informada no cadastro';
+
+          // Cruza chapas da faca com o estoque atual do Stockly quando o assunto envolver chapas
+          let resumoEstoqueChapas = '';
+          if (pedeChapas && f.chapasLista.length) {
+            const baseChapas = await carregarBaseChapaCaixas();
+            const saldosEncontrados = [];
+            for (const ch of f.chapasLista) {
+              const est = resumirEstoqueDaChapa(ch, [ch], baseChapas.estoqueChapas);
+              if (est) {
+                const qtdTxt = est.totalQtdChapas !== null
+                  ? `${est.totalQtdChapas.toLocaleString('pt-BR')} chapas (${fmtQtd(est.totalPallets, 'pallet')} pl)`
+                  : `${fmtQtd(est.totalPallets, 'pallet')} pallet(s)`;
+                saldosEncontrados.push(`**${ch}**: ${qtdTxt}`);
+              }
+            }
+            if (saldosEncontrados.length) {
+              resumoEstoqueChapas = `\nEm estoque no Stockly agora: ${saldosEncontrados.join(' • ')}.`;
+            }
+          }
+
+          if (perguntaOuPlanaRotativa || (pedeTipo && !pedeChapas && !pedeMedida && !pedeFoto)) {
+            resposta = pick([
+              `A faca **${f.nomeExibicao}** é **${f.categoriaFmt}**!`,
+              `Pelo cadastro do Ecoflow, a faca **${f.nomeExibicao}** é do tipo **${f.categoriaFmt}**.`
+            ]);
+            const extras = [
+              f.medida ? `Medida: **${f.medida}**` : null,
+              f.configuracao ? `Configuração: **${f.configuracao}**` : null,
+              f.chapasLista.length ? `Chapas: ${chapasFmt}` : null
+            ].filter(Boolean);
+            if (extras.length) resposta += `\n${extras.join(' • ')}.`;
+          } else if (pedeChapas) {
+            resposta = f.chapasLista.length
+              ? `A faca **${f.nomeExibicao}** (${f.categoriaFmt}) utiliza: ${chapasFmt}.${resumoEstoqueChapas}`
+              : `A faca **${f.nomeExibicao}** (${f.categoriaFmt}) ainda está sem chapas preenchidas no cadastro do Ecoflow.`;
+          } else if (pedeMedida) {
+            resposta = `A faca **${f.nomeExibicao}** (${f.categoriaFmt}) tem medida **${f.medida || 'não informada'}**` +
+              (f.tamanho_referencia ? ` e referência **${f.tamanho_referencia}**` : '') + '.';
+          } else if (pedeVersao || pedeComponente || pedeConfiguracao || pedeUtilizacao) {
+            const detalhes = [
+              f.versao ? `• **Versão:** ${f.versao}` : null,
+              f.componente ? `• **Componente:** ${f.componente}` : null,
+              f.configuracao ? `• **Configuração:** ${f.configuracao}` : null,
+              f.utilizacao ? `• **Utilização:** ${f.utilizacao}` : null,
+              f.medida ? `• **Medida:** ${f.medida}` : null
+            ].filter(Boolean);
+            resposta = `Aqui estão os detalhes técnicos da faca **${f.nomeExibicao}** (**${f.categoriaFmt}**):\n` +
+              (detalhes.length ? detalhes.join('\n') : 'Sem detalhes adicionais preenchidos além da categoria.');
+          } else if (pedeFoto) {
+            resposta = f.fotoUrl
+              ? `Aqui está a foto da faca **${f.nomeExibicao}** (**${f.categoriaFmt}**${f.medida ? ` • ${f.medida}` : ''}) — clique na imagem para ampliar:`
+              : `A faca **${f.nomeExibicao}** (${f.categoriaFmt}) está cadastrada no Ecoflow, mas ainda **não possui foto** anexada.`;
+          } else {
+            resposta = `Encontrei a faca **${f.nomeExibicao}** no Ecoflow — ela é **${f.categoriaFmt}**` +
+              (f.medida ? `, medida **${f.medida}**` : '') +
+              (f.chapasLista.length ? `, usando ${chapasFmt}` : '') + '.';
+          }
+
+          const fichaLinhas = [
+            ['ID', String(f.id)],
+            ['Categoria', f.categoriaFmt && f.categoriaFmt !== '-' ? f.categoriaFmt : 'Não informado'],
+            ['Modelo', f.modelo || 'Não informado'],
+            ['Tam. Referência', f.tamanho_referencia || 'Não informado'],
+            ['Medida', f.medida || 'Não informado'],
+            ['Versão', f.versao || 'Não informado'],
+            ['Componente', f.componente || 'Não informado'],
+            ['Configuração', f.configuracao || 'Não informado'],
+            ['Utilização', f.utilizacao || 'Não informado'],
+            ['Chapas Utilizadas', f.chapasLista.length ? f.chapasLista.join(', ') : 'Não informado']
+          ];
+
+          fichasFacas = [montarFichaFacaObj(f)];
+
+          relatorio = {
+            titulo: `Ficha Técnica da Faca - ${f.nomeExibicao}`,
+            subtitulo: `Consulta: "${perguntaOriginal}"`,
+            resumo: limparMarkdown(resposta),
+            colunas: ['Campo', 'Informação'],
+            linhas: fichaLinhas
+          };
+        } else {
+          // Múltiplas facas compatíveis (ex.: várias versões/componentes da N35)
+          entidades.faca = encontradas[0].nomeExibicao;
+          entidades.facas_encontradas = encontradas.slice(0, 10).map(f => f.id);
+
+          const qtdPlanas = encontradas.filter(f => f.categoriaNorm === 'plana').length;
+          const qtdRotativas = encontradas.filter(f => f.categoriaNorm === 'rotativa').length;
+          const tiposUnicos = Array.from(new Set(encontradas.map(f => f.categoriaFmt).filter(t => t !== '-')));
+          const comFoto = encontradas.filter(f => f.fotoUrl);
+
+          if ((perguntaOuPlanaRotativa || pedeTipo) && qtdPlanas > 0 && qtdRotativas > 0) {
+            resposta = `Temos **nos dois tipos** no Ecoflow! Encontrei **${encontradas.length} facas** compatíveis: **${qtdPlanas} Plana${qtdPlanas > 1 ? 's' : ''}** e **${qtdRotativas} Rotativa${qtdRotativas > 1 ? 's' : ''}**.`;
+          } else if ((perguntaOuPlanaRotativa || pedeTipo) && tiposUnicos.length === 1) {
+            resposta = `Encontrei **${encontradas.length} faca(s)** com essa referência e todas são **${tiposUnicos[0]}**:`;
+          } else if (pedeChapas) {
+            const comChapas = encontradas.filter(f => f.chapasLista.length > 0);
+            resposta = comChapas.length
+              ? `Encontrei **${encontradas.length} faca(s)** compatíveis — olha as chapas utilizadas por cada uma:`
+              : `Encontrei **${encontradas.length} faca(s)** compatíveis no Ecoflow, mas nenhuma está com o campo **chapas utilizadas** preenchido ainda.`;
+          } else if (pedeFoto) {
+            resposta = comFoto.length
+              ? `Achei **${encontradas.length} faca(s)** compatíveis (**${comFoto.length}** com imagem) — clique em qualquer foto para ampliar:`
+              : `Achei **${encontradas.length} faca(s)** compatíveis, mas nenhuma tem foto cadastrada ainda no Ecoflow.`;
+          } else {
+            resposta = `Encontrei **${encontradas.length} faca(s)** no Ecoflow que batem com sua consulta:`;
+          }
+
+          if (comFoto.length > 6) {
+            resposta += ` Exibindo 6 de ${comFoto.length} fotos disponíveis.`;
+          }
+
+          const montarFichaMulti = (item) => ({
+            id: item.id,
+            titulo: item.nomeExibicao,
+            categoria: item.categoriaFmt && item.categoriaFmt !== '-' ? item.categoriaFmt : 'Não informado',
+            categoria_norm: item.categoriaNorm || '',
+            modelo: item.modelo || 'Não informado',
+            tamanho_referencia: item.tamanho_referencia || 'Não informado',
+            medida: item.medida || 'Não informado',
+            versao: item.versao || 'Não informado',
+            componente: item.componente || 'Não informado',
+            configuracao: item.configuracao || 'Não informado',
+            utilizacao: item.utilizacao || 'Não informado',
+            chapas_utilizadas: item.chapasLista || [],
+            foto_url: item.fotoUrl || null
+          });
+
+          if (encontradas.length <= 12) {
+            // Até 12 variações: exibe a ficha técnica completa + foto de cada faca em cards
+            fichasFacas = encontradas.map(montarFichaMulti);
+          } else {
+            // Mais de 12 resultados: tabela resumida + até 6 fotos + exportação completa
+            tabela = {
+              colunas: ['Modelo / Ref.', 'Tipo', 'Versão', 'Config. / Comp.', 'Medida', 'Chapas'],
+              linhas: encontradas.slice(0, 20).map(f => [
+                f.nomeExibicao,
+                f.categoriaFmt,
+                f.versao || '-',
+                [f.configuracao, f.componente].filter(Boolean).join(' / ') || '-',
+                f.medida || '-',
+                f.chapasLista.length ? f.chapasLista.join(', ') : '-'
+              ])
+            };
+            imagens = comFoto.slice(0, 6).map(f => ({
+              faca_id: f.id,
+              titulo: f.nomeExibicao,
+              subtitulo: [f.categoriaFmt, f.configuracao, f.componente, f.medida].filter(Boolean).join(' • '),
+              url: f.fotoUrl
+            }));
+          }
+
+          relatorio = {
+            titulo: 'Consulta de Facas (Ecoflow)',
+            subtitulo: `Consulta: "${perguntaOriginal}"`,
+            resumo: limparMarkdown(resposta),
+            colunas: ['ID', 'Categoria', 'Modelo', 'Tam. Referência', 'Medida', 'Versão', 'Componente', 'Configuração', 'Utilização', 'Chapas Utilizadas'],
+            linhas: encontradas.map(f => [
+              String(f.id),
+              f.categoriaFmt,
+              f.modelo || '-',
+              f.tamanho_referencia || '-',
+              f.medida || '-',
+              f.versao || '-',
+              f.componente || '-',
+              f.configuracao || '-',
+              f.utilizacao || '-',
+              f.chapasLista.length ? f.chapasLista.join(', ') : '-'
+            ])
+          };
+        }
+      }
+    } else if (intencao === 'MEDIDA_CHAPA') {} else if (intencao === 'MEDIDA_CHAPA') {
       const base = await carregarBaseChapaCaixas();
       let encontradas = identificarChapasNaPergunta(q, base, medidaMatch);
 
@@ -2719,9 +3620,47 @@ router.post('/chat', async (req, res) => {
         };
       }
     } else if (intencao === 'CONSULTA_PEDIDOS') {
-      const where = ["p.status IN ('ABERTO', 'PARCIAL')"];
+      const querAtrasados = /\b(atrasad[oa]s?|em\s+atraso|vencid[oa]s?)\b/.test(q);
+      const querConcluidos = /\b(concluid[oa]s?|entregues?|finalizad[oa]s?|recebid[oa]s?)\b/.test(q);
+      const querCancelados = /\b(cancelad[oa]s?)\b/.test(q);
+      const querTodosStatus = Boolean(periodoMatch) && /\b(todos|geral|historico)\b/.test(q);
+
+      const where = [];
       const params = [];
+
+      if (querConcluidos) {
+        where.push("p.status = 'CONCLUIDO'");
+      } else if (querCancelados) {
+        where.push("p.status = 'CANCELADO'");
+      } else if (querTodosStatus) {
+        where.push("p.status <> 'CANCELADO'");
+      } else {
+        where.push("p.status IN ('ABERTO', 'PARCIAL')");
+      }
+
+      if (querAtrasados) {
+        const { iso: hojeIso } = hojeBahiaPartes();
+        where.push('p.previsao_entrega IS NOT NULL AND DATE(p.previsao_entrega) < ?');
+        params.push(hojeIso);
+      }
+
+      if (periodoMatch) {
+        const colData = periodoMatch.campo === 'data_pedido' ? 'p.data_pedido' : 'p.previsao_entrega';
+        where.push(`${colData} IS NOT NULL`);
+        if (periodoMatch.inicio && periodoMatch.fim) {
+          where.push(`DATE(${colData}) BETWEEN ? AND ?`);
+          params.push(periodoMatch.inicio, periodoMatch.fim);
+        } else if (periodoMatch.inicio) {
+          where.push(`DATE(${colData}) >= ?`);
+          params.push(periodoMatch.inicio);
+        } else if (periodoMatch.fim) {
+          where.push(`DATE(${colData}) <= ?`);
+          params.push(periodoMatch.fim);
+        }
+      }
+
       if (fornecedorMatch) { where.push('p.fornecedor_id = ?'); params.push(fornecedorMatch.id); }
+      if (categoriaMatch) { where.push('p.categoria_id = ?'); params.push(categoriaMatch.id); }
       if (medidaMatch) {
         where.push("(LOWER(REPLACE(REPLACE(COALESCE(i.medida, ''), '×', 'x'), ' ', '')) = ? OR LOWER(REPLACE(REPLACE(COALESCE(i.medida, ''), '×', 'x'), ' ', '')) = ?)");
         params.push(normChapa(medidaMatch.direta), normChapa(medidaMatch.invertida));
@@ -2740,18 +3679,28 @@ router.post('/chat', async (req, res) => {
         JOIN insumos i ON i.id = pi.insumo_id
         JOIN categorias_insumo c ON c.id = p.categoria_id
         WHERE ${where.join(' AND ')}
-        ORDER BY p.previsao_entrega IS NULL, p.previsao_entrega ASC
+        ORDER BY p.previsao_entrega IS NULL, p.previsao_entrega ASC, p.data_pedido DESC
         LIMIT 300
       `, params);
 
+      const deForn = fornecedorMatch ? ` na **${fornecedorMatch.nome}**` : '';
+      const noPeriodo = periodoMatch ? ` para **${periodoMatch.label}**` : '';
+
       if (rows.length) {
         const totalFaltante = rows.reduce((s, r) => s + Math.max(0, Number(r.qtd_pedida) - Number(r.qtd_recebida)), 0);
-        const deForn = fornecedorMatch ? ` na **${fornecedorMatch.nome}**` : '';
-        resposta = pick([
-          `Temos **${rows.length} item(ns)** em aberto${deForn}, somando **${totalFaltante.toLocaleString('pt-BR')}** ainda pra chegar:`,
-          `Dei uma olhada em Compras e achei **${rows.length} item(ns)** a caminho${deForn} (faltam **${totalFaltante.toLocaleString('pt-BR')}** no total):`,
-          `Hoje constam **${rows.length} item(ns)** pendentes${deForn} — saldo a receber de **${totalFaltante.toLocaleString('pt-BR')}**:`
-        ]);
+
+        if (querAtrasados) {
+          resposta = `Encontrei **${rows.length} item(ns) atrasado(s)**${deForn}${noPeriodo}, somando **${totalFaltante.toLocaleString('pt-BR')}** pendentes:`;
+        } else if (periodoMatch) {
+          const verb = periodoMatch.campo === 'data_pedido' ? 'feitos' : 'previstos';
+          resposta = `Para **${periodoMatch.label}**, encontrei **${rows.length} item(ns)** ${verb}${deForn}, somando **${totalFaltante.toLocaleString('pt-BR')}** ainda a receber:`;
+        } else {
+          resposta = pick([
+            `Temos **${rows.length} item(ns)** em aberto${deForn}, somando **${totalFaltante.toLocaleString('pt-BR')}** ainda pra chegar:`,
+            `Dei uma olhada em Compras e achei **${rows.length} item(ns)** a caminho${deForn} (faltam **${totalFaltante.toLocaleString('pt-BR')}** no total):`,
+            `Hoje constam **${rows.length} item(ns)** pendentes${deForn} — saldo a receber de **${totalFaltante.toLocaleString('pt-BR')}**:`
+          ]);
+        }
 
         tabela = {
           colunas: ['Pedido', 'Fornecedor', 'Item', 'Pendente', 'Prev.'],
@@ -2764,8 +3713,14 @@ router.post('/chat', async (req, res) => {
           ])
         };
 
+        const tituloParts = [
+          querAtrasados ? 'Pedidos Atrasados' : 'Pedidos de Compra',
+          fornecedorMatch?.nome,
+          periodoMatch?.label
+        ].filter(Boolean);
+
         relatorio = {
-          titulo: `Pedidos de Compra em Aberto${fornecedorMatch ? ' - ' + fornecedorMatch.nome : ''}`,
+          titulo: tituloParts.join(' - '),
           subtitulo: `Consulta: "${perguntaOriginal}"`,
           resumo: limparMarkdown(resposta),
           colunas: ['Pedido', 'Fornecedor', 'Categoria', 'Medida / Modelo', 'Pedido', 'Recebido', 'Pendente', 'Prev. Entrega', 'Status'],
@@ -2785,10 +3740,17 @@ router.post('/chat', async (req, res) => {
           })
         };
       } else {
-        resposta = pick([
-          `Tudo limpo por aqui — não há pedidos em aberto${fornecedorMatch ? ` com a **${fornecedorMatch.nome}**` : ''} para esse filtro.`,
-          `Não encontrei nenhum pedido pendente${fornecedorMatch ? ` na **${fornecedorMatch.nome}**` : ''} no momento.`
-        ]);
+        if (querAtrasados) {
+          resposta = `Boa notícia${chamarNome}: não há nenhum pedido atrasado${deForn}${noPeriodo}!`;
+        } else if (periodoMatch) {
+          const verb = periodoMatch.campo === 'data_pedido' ? 'registrado' : 'previsto';
+          resposta = `Não encontrei nenhum pedido ${verb} para **${periodoMatch.label}**${deForn}.`;
+        } else {
+          resposta = pick([
+            `Tudo limpo por aqui — não há pedidos em aberto${deForn} para esse filtro.`,
+            `Não encontrei nenhum pedido pendente${deForn} no momento.`
+          ]);
+        }
       }
     } else if (intencao === 'CONSULTA_FORNECEDORES') {
       const whereF = ['f.ativo = 1'];
@@ -3156,6 +4118,8 @@ router.post('/chat', async (req, res) => {
       entidades,
       resposta,
       tabela,
+      imagens,
+      fichas_facas: fichasFacas,
       relatorio,
       formato_solicitado: relatorio ? formatoSolicitado : null,
       acoes,
