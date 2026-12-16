@@ -481,6 +481,428 @@ function extrairIntervaloDatas(textoNorm) {
   return null;
 }
 
+const RX_COMPARATIVO = /\b(compar(?:a|e|ar|acao|ativo)|diferenca\s+entre|versus|vs\.?|melhor\s+entre|qual\s+(?:e\s+)?melhor\b.*\bou\b|quem\s+(?:e\s+)?melhor\b.*\bou\b|lado\s+a\s+lado)\b/;
+
+const RX_INICIO_SEGUNDA_PERGUNTA = /^(?:tambem\s+|tb\s+|tbm\s+|me\s+(?:diz|diga|fala|mostra|passa)\s+|quais?\s+|qual\s+|quanto[as]?\s+|como\s+|quem\s+|onde\s+|tem(?:os)?\s+|ha\s+|mostr[ae]r?\s+|exib[ae]r?\s+|ger[ae]r?\s+|list[ae]r?\s+|pedidos?\b|estoque\b|facas?\b|medidas?\b|prazos?\b|padroes?\b|padrao\b|sem\s+estoque\b|resumo\b|a\s+faca\b|o\s+estoque\b|os\s+pedidos?\b)/;
+
+function detectarComparativo(qNorm, fornecedoresLista = []) {
+  if (RX_COMPARATIVO.test(qNorm)) return true;
+  if (/\b[a-z]{3,}\s+x\s+[a-z]{3,}\b/.test(qNorm)) return true;
+  const fornsEncontrados = fornecedoresLista.filter(f => qNorm.includes(normalizar(f.nome)));
+  if (
+    fornsEncontrados.length >= 2 &&
+    /\b(melhor|pior|rapid[oa]|atras[ao]|prazo|compar|diferenca|versus|vs|x)\b/.test(qNorm)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function dividirPerguntasCompostas(perguntaOriginal, fornecedoresLista = []) {
+  const txt = String(perguntaOriginal || '').trim();
+  if (txt.length < 14) return [txt];
+  const q = normalizar(txt);
+
+  if (detectarComparativo(q, fornecedoresLista)) return [txt];
+
+  const mInterrog = txt.match(/^([^?]{6,}\?)\s*(.{6,})$/);
+  if (mInterrog) {
+    return [mInterrog[1].trim(), mInterrog[2].trim()];
+  }
+
+  const porSep = txt.split(/\s*[;\n]+\s*/).map(s => s.trim()).filter(s => s.length >= 8);
+  if (porSep.length >= 2) {
+    return porSep.slice(0, 2);
+  }
+
+  if (/\bentre\s+\d{1,2}[/-]\d{1,2}\s+e\s+\d{1,2}[/-]\d{1,2}\b/.test(q)) return [txt];
+  if (/\b(remov(?:er|a)|tir(?:ar|e)|exclu(?:ir|a)|ocult(?:ar|e)|sem\s+as?\s+colunas?)\b/.test(q)) return [txt];
+
+  const rxE = /(?:,\s*|\s+)e\s+(?:tambem\s+|também\s+)?/gi;
+  let m;
+  while ((m = rxE.exec(txt)) !== null) {
+    const left = txt.slice(0, m.index).replace(/^[\s,]+|[\s,]+$/g, '');
+    const right = txt.slice(m.index + m[0].length).replace(/^[\s,]+|[\s,]+$/g, '');
+    if (left.length < 10 || right.length < 8) continue;
+
+    const leftNorm = normalizar(left);
+    const rightNorm = normalizar(right);
+
+    if (/\bpard[ao]s?$/.test(leftNorm) && /^branc[ao]s?\b/.test(rightNorm)) continue;
+    if (/\bbranc[ao]s?$/.test(leftNorm) && /^pard[ao]s?\b/.test(rightNorm)) continue;
+
+    if (RX_INICIO_SEGUNDA_PERGUNTA.test(rightNorm)) {
+      return [left, right];
+    }
+  }
+
+  return [txt];
+}
+
+function dividirLadosComparativo(qNorm) {
+  let limpo = String(qNorm || '')
+    .replace(
+      /^(?:me\s+)?(?:compar(?:a|e|ar)|fa(?:z|ca)\s+(?:um\s+)?comparativo(?:\s+d[eo]s?)?|qual\s+(?:e\s+)?a\s+diferenca\s+entre|diferenca\s+entre|qual\s+(?:e\s+)?melhor\s*(?:entre|:)?|quem\s+(?:e\s+)?melhor\s*(?:entre|:)?|comparativo\s+(?:entre|de|dos|das)?)\s*/,
+      ''
+    )
+    .replace(/[?!.:]+$/g, '')
+    .replace(/\b(?:nos?\s+ultimos?\s+\d+\s+dias?|n?ess[ae]\s+(?:semana|mes)|n?ess[ae]\s+periodo)\b.*$/, '')
+    .trim();
+
+  const separadores = [
+    /\s+versus\s+/,
+    /\s+vs\.?\s+/,
+    /\s+contra\s+/,
+    /\s+com\s+(?:a\s+|o\s+)?/,
+    /\s+ou\s+(?:a\s+|o\s+)?/,
+    /\s+e\s+(?:a\s+|o\s+)?/
+  ];
+
+  for (const sep of separadores) {
+    const idx = limpo.search(sep);
+    if (idx > 0) {
+      const m = limpo.match(sep);
+      const a = limpo.slice(0, idx).trim();
+      const b = limpo.slice(idx + m[0].length).trim();
+      if (a.length >= 2 && b.length >= 2) return [a, b];
+    }
+  }
+
+  const mX = limpo.match(/^(.+?)\s+x\s+(.+)$/);
+  if (mX && !(/\d$/.test(mX[1].trim()) && /^\d/.test(mX[2].trim()))) {
+    return [mX[1].trim(), mX[2].trim()];
+  }
+  return [];
+}
+
+async function executarComparativo({
+  perguntaOriginal,
+  q,
+  fornecedores,
+  periodoMatch,
+  fornecedorMatch
+}) {
+  // 1. COMPARATIVO DE FORNECEDORES
+  const fornsEncontrados = fornecedores
+    .filter(f => q.includes(normalizar(f.nome)))
+    .sort((a, b) => q.indexOf(normalizar(a.nome)) - q.indexOf(normalizar(b.nome)))
+    .slice(0, 3);
+
+  if (fornsEncontrados.length >= 2) {
+    const ids = fornsEncontrados.map(f => f.id);
+    const ph = ids.map(() => '?').join(',');
+    const { iso: hojeIso } = hojeBahiaPartes();
+
+    const [statsRows] = await stocklyPool.query(`
+      SELECT f.id, f.nome, f.prazo_medio_dias,
+             s.prazo_real_medio_dias, s.taxa_atraso_pct,
+             s.taxa_entrega_completa_pct, s.total_pedidos_analisados
+      FROM fornecedores f
+      LEFT JOIN assistente_fornecedor_stats s ON s.fornecedor_id = f.id
+      WHERE f.id IN (${ph})
+    `, ids);
+    const statsMap = new Map(statsRows.map(r => [Number(r.id), r]));
+
+    const wherePed = [`p.fornecedor_id IN (${ph})`, "p.status <> 'CANCELADO'"];
+    const paramsPed = [...ids];
+    if (periodoMatch) {
+      if (periodoMatch.inicio && periodoMatch.fim) {
+        wherePed.push('DATE(p.data_pedido) BETWEEN ? AND ?');
+        paramsPed.push(periodoMatch.inicio, periodoMatch.fim);
+      } else if (periodoMatch.inicio) {
+        wherePed.push('DATE(p.data_pedido) >= ?');
+        paramsPed.push(periodoMatch.inicio);
+      } else if (periodoMatch.fim) {
+        wherePed.push('DATE(p.data_pedido) <= ?');
+        paramsPed.push(periodoMatch.fim);
+      }
+    }
+
+    const [pedRows] = await stocklyPool.query(`
+      SELECT p.fornecedor_id,
+             COUNT(DISTINCT p.id) AS total_pedidos,
+             COUNT(DISTINCT CASE WHEN p.status IN ('ABERTO', 'PARCIAL') THEN p.id END) AS pedidos_abertos,
+             COUNT(DISTINCT CASE WHEN p.status IN ('ABERTO', 'PARCIAL') AND p.previsao_entrega IS NOT NULL AND DATE(p.previsao_entrega) < ? THEN p.id END) AS atrasados_abertos,
+             COALESCE(SUM(pi.qtd_pedida), 0) AS vol_pedido,
+             COALESCE(SUM(pi.qtd_recebida), 0) AS vol_recebido
+      FROM pedidos_compra p
+      LEFT JOIN pedido_itens pi ON pi.pedido_id = p.id AND pi.status_item <> 'CANCELADO'
+      WHERE ${wherePed.join(' AND ')}
+      GROUP BY p.fornecedor_id
+    `, [hojeIso, ...paramsPed]);
+    const pedMap = new Map(pedRows.map(r => [Number(r.fornecedor_id), r]));
+
+    const [estRows] = await stocklyPool.query(`
+      SELECT fornecedor_id,
+             COUNT(*) AS posicoes,
+             SUM(CASE WHEN estado_alerta = 'SEM_ESTOQUE' THEN 1 ELSE 0 END) AS zerados,
+             COALESCE(SUM(CASE WHEN categoria_slug = 'chapas' THEN saldo_atual ELSE 0 END), 0) AS pallets,
+             COALESCE(SUM(CASE WHEN categoria_slug = 'chapas' THEN COALESCE(qtd_chapas, 0) ELSE 0 END), 0) AS chapas
+      FROM vw_estoque_alertas
+      WHERE fornecedor_id IN (${ph})
+      GROUP BY fornecedor_id
+    `, ids);
+    const estMap = new Map(estRows.map(r => [Number(r.fornecedor_id), r]));
+
+    const dados = fornsEncontrados.map(f => {
+      const st = statsMap.get(Number(f.id)) || {};
+      const pd = pedMap.get(Number(f.id)) || {};
+      const es = estMap.get(Number(f.id)) || {};
+      return {
+        nome: f.nome,
+        prazoReal: st.prazo_real_medio_dias != null ? Number(st.prazo_real_medio_dias) : null,
+        prazoCad: st.prazo_medio_dias != null ? Number(st.prazo_medio_dias) : null,
+        atraso: st.taxa_atraso_pct != null ? Number(st.taxa_atraso_pct) : null,
+        completude: st.taxa_entrega_completa_pct != null ? Number(st.taxa_entrega_completa_pct) : null,
+        totalPedidos: Number(pd.total_pedidos || 0),
+        abertos: Number(pd.pedidos_abertos || 0),
+        atrasadosAbertos: Number(pd.atrasados_abertos || 0),
+        volPedido: Number(pd.vol_pedido || 0),
+        volRecebido: Number(pd.vol_recebido || 0),
+        posicoes: Number(es.posicoes || 0),
+        zerados: Number(es.zerados || 0),
+        pallets: Number(es.pallets || 0),
+        chapas: Number(es.chapas || 0)
+      };
+    });
+
+    const comPrazo = dados.filter(d => d.prazoReal !== null).sort((a, b) => a.prazoReal - b.prazoReal);
+    const comAtraso = dados.filter(d => d.atraso !== null).sort((a, b) => a.atraso - b.atraso);
+    const porVolume = [...dados].sort((a, b) => b.volPedido - a.volPedido);
+
+    const destaques = [];
+    if (comPrazo.length >= 2 && comPrazo[0].prazoReal !== comPrazo[1].prazoReal) {
+      destaques.push(`**${comPrazo[0].nome}** entrega mais rápido (**${comPrazo[0].prazoReal} dias** em média)`);
+    }
+    if (comAtraso.length >= 2 && comAtraso[0].atraso !== comAtraso[1].atraso) {
+      destaques.push(`**${comAtraso[0].nome}** tem menor atraso (**${comAtraso[0].atraso}%**)`);
+    }
+    if (porVolume[0].volPedido > 0 && porVolume[0].volPedido !== porVolume[1].volPedido) {
+      destaques.push(`**${porVolume[0].nome}** concentra o maior volume comprado (**${porVolume[0].volPedido.toLocaleString('pt-BR')}**)`);
+    }
+
+    const nomesLabel = dados.map(d => `**${d.nome}**`).join(' vs ');
+    const periodoTxt = periodoMatch ? ` (${periodoMatch.label})` : '';
+    const resposta = `Comparativo direto entre ${nomesLabel}${periodoTxt}:` +
+      (destaques.length ? `\n• ${destaques.join('\n• ')}.` : '');
+
+    const colunas = ['Indicador', ...dados.map(d => d.nome)];
+    const linhas = [
+      ['Prazo Real Médio', ...dados.map(d => d.prazoReal !== null ? `${d.prazoReal} dias` : (d.prazoCad !== null ? `${d.prazoCad}d (cad.)` : '-'))],
+      ['Taxa de Atraso', ...dados.map(d => d.atraso !== null ? `${d.atraso}%` : '-')],
+      ['Entrega Completa', ...dados.map(d => d.completude !== null ? `${d.completude}%` : '-')],
+      [periodoMatch ? `Pedidos (${periodoMatch.label})` : 'Pedidos Analisados', ...dados.map(d => String(d.totalPedidos))],
+      ['Em Aberto (Atrasados)', ...dados.map(d => `${d.abertos} (${d.atrasadosAbertos} atr.)`)],
+      ['Volume Comprado', ...dados.map(d => d.volPedido.toLocaleString('pt-BR'))],
+      ['Volume Recebido', ...dados.map(d => d.volRecebido.toLocaleString('pt-BR'))],
+      ['Estoque Atual (Pallets)', ...dados.map(d => `${fmtQtd(d.pallets, 'pallet')} pl (${d.chapas.toLocaleString('pt-BR')} ch)`)],
+      ['Itens Sem Estoque', ...dados.map(d => `${d.zerados} de ${d.posicoes}`)]
+    ];
+
+    return {
+      ok: true,
+      resposta,
+      tabela: { colunas, linhas },
+      relatorio: {
+        titulo: `Comparativo de Fornecedores - ${dados.map(d => d.nome).join(' vs ')}`,
+        subtitulo: `Consulta: "${perguntaOriginal}"`,
+        resumo: limparMarkdown(resposta),
+        colunas,
+        linhas
+      }
+    };
+  }
+
+  // 2. COMPARATIVO PARDO vs BRANCO
+  if (/\bpard[ao]s?\b/.test(q) && /\bbranc[ao]s?\b/.test(q)) {
+    const whereM = ["material IN ('PARDO', 'BRANCO')"];
+    const paramsM = [];
+    if (fornecedorMatch) {
+      whereM.push('fornecedor_id = ?');
+      paramsM.push(fornecedorMatch.id);
+    }
+
+    const [rows] = await stocklyPool.query(`
+      SELECT material,
+             COUNT(*) AS posicoes,
+             SUM(CASE WHEN saldo_atual > 0 THEN 1 ELSE 0 END) AS com_saldo,
+             SUM(CASE WHEN estado_alerta = 'SEM_ESTOQUE' THEN 1 ELSE 0 END) AS sem_estoque,
+             SUM(CASE WHEN estado_alerta = 'COMPRAR' THEN 1 ELSE 0 END) AS comprar,
+             COALESCE(SUM(saldo_atual), 0) AS total_pallets,
+             COALESCE(SUM(COALESCE(qtd_chapas, 0)), 0) AS total_chapas
+      FROM vw_estoque_alertas
+      WHERE ${whereM.join(' AND ')}
+      GROUP BY material
+    `, paramsM);
+
+    const mapMat = new Map(rows.map(r => [r.material, r]));
+    const pardo = mapMat.get('PARDO') || {};
+    const branco = mapMat.get('BRANCO') || {};
+
+    const plP = Number(pardo.total_pallets || 0);
+    const plB = Number(branco.total_pallets || 0);
+    const chP = Number(pardo.total_chapas || 0);
+    const chB = Number(branco.total_chapas || 0);
+    const fornTxt = fornecedorMatch ? ` (${fornecedorMatch.nome})` : '';
+
+    const resposta = `Comparativo de estoque **Pardo vs Branco**${fornTxt}: hoje temos **${fmtQtd(plP, 'pallet')} pallet(s)** de **Pardo** (${chP.toLocaleString('pt-BR')} chapas) contra **${fmtQtd(plB, 'pallet')} pallet(s)** de **Branco** (${chB.toLocaleString('pt-BR')} chapas).`;
+
+    const colunas = ['Indicador', 'Pardo', 'Branco'];
+    const linhas = [
+      ['Posições Cadastradas', String(pardo.posicoes || 0), String(branco.posicoes || 0)],
+      ['Posições com Saldo', String(pardo.com_saldo || 0), String(branco.com_saldo || 0)],
+      ['Total em Pallets', `${fmtQtd(plP, 'pallet')} pallet`, `${fmtQtd(plB, 'pallet')} pallet`],
+      ['Total em Chapas', chP.toLocaleString('pt-BR'), chB.toLocaleString('pt-BR')],
+      ['Abaixo do Mínimo', String(pardo.comprar || 0), String(branco.comprar || 0)],
+      ['Sem Estoque', String(pardo.sem_estoque || 0), String(branco.sem_estoque || 0)]
+    ];
+
+    return {
+      ok: true,
+      resposta,
+      tabela: { colunas, linhas },
+      relatorio: {
+        titulo: `Comparativo Pardo vs Branco${fornTxt}`,
+        subtitulo: `Consulta: "${perguntaOriginal}"`,
+        resumo: limparMarkdown(resposta),
+        colunas,
+        linhas
+      }
+    };
+  }
+
+  const lados = dividirLadosComparativo(q);
+
+  // 3. COMPARATIVO DE FACAS (Ecoflow)
+  if (/\bfacas?\b/.test(q) && lados.length === 2) {
+    const facas = await carregarFacasEcoflow();
+    const resA = buscarFacasNaPergunta(lados[0], lados[0], facas, {});
+    const resB = buscarFacasNaPergunta(lados[1], lados[1], facas, {});
+
+    if (resA.length && resB.length) {
+      const fA = resA[0];
+      const fB = resB.find(x => x.id !== fA.id) || resB[0];
+      if (fA.id !== fB.id) {
+        const resposta = `Comparativo direto entre as facas **${fA.nomeExibicao}** (${fA.categoriaFmt}) e **${fB.nomeExibicao}** (${fB.categoriaFmt}):`;
+        const colunas = ['Campo', fA.nomeExibicao, fB.nomeExibicao];
+        const linhas = [
+          ['Tipo / Categoria', fA.categoriaFmt || 'Não informado', fB.categoriaFmt || 'Não informado'],
+          ['Modelo', fA.modelo || 'Não informado', fB.modelo || 'Não informado'],
+          ['Tam. Referência', fA.tamanho_referencia || 'Não informado', fB.tamanho_referencia || 'Não informado'],
+          ['Medida', fA.medida || 'Não informado', fB.medida || 'Não informado'],
+          ['Versão', fA.versao || 'Não informado', fB.versao || 'Não informado'],
+          ['Componente', fA.componente || 'Não informado', fB.componente || 'Não informado'],
+          ['Configuração', fA.configuracao || 'Não informado', fB.configuracao || 'Não informado'],
+          ['Utilização', fA.utilizacao || 'Não informado', fB.utilizacao || 'Não informado'],
+          ['Chapas Utilizadas', fA.chapasLista.join(', ') || 'Não informado', fB.chapasLista.join(', ') || 'Não informado']
+        ];
+        const imagens = [fA, fB]
+          .filter(f => f.fotoUrl)
+          .map(f => ({
+            faca_id: f.id,
+            titulo: f.nomeExibicao,
+            subtitulo: [f.categoriaFmt, f.medida, f.configuracao].filter(Boolean).join(' • '),
+            url: f.fotoUrl
+          }));
+
+        return {
+          ok: true,
+          resposta,
+          tabela: { colunas, linhas },
+          imagens,
+          relatorio: {
+            titulo: `Comparativo de Facas - ${fA.nomeExibicao} vs ${fB.nomeExibicao}`,
+            subtitulo: `Consulta: "${perguntaOriginal}"`,
+            resumo: limparMarkdown(resposta),
+            colunas,
+            linhas
+          }
+        };
+      }
+    }
+  }
+
+  // 4. COMPARATIVO DE CHAPAS
+  const base = await carregarBaseChapaCaixas();
+  let chapasComp = [];
+
+  if (lados.length === 2) {
+    const cA = identificarChapasNaPergunta(lados[0], base, extrairMedida(lados[0]));
+    const cB = identificarChapasNaPergunta(lados[1], base, extrairMedida(lados[1]));
+    if (cA.length && cB.length) {
+      const escolhidaA = cA[0];
+      const escolhidaB = cB.find(x => x.chapaNorm !== escolhidaA.chapaNorm) || cB[0];
+      if (escolhidaA.chapaNorm !== escolhidaB.chapaNorm) {
+        chapasComp = [escolhidaA, escolhidaB];
+      }
+    }
+  }
+
+  if (chapasComp.length < 2) {
+    const qChapa = normChapa(q);
+    const achadas = base.chapasCatalogo
+      .filter(c => bateTermoExato(qChapa, c.chapaNorm))
+      .sort((a, b) => qChapa.indexOf(a.chapaNorm) - qChapa.indexOf(b.chapaNorm));
+    const unicas = [];
+    for (const c of achadas) {
+      if (!unicas.some(u => u.chapaNorm === c.chapaNorm)) unicas.push(c);
+    }
+    if (unicas.length >= 2) chapasComp = unicas.slice(0, 3);
+  }
+
+  if (chapasComp.length >= 2) {
+    const detalhes = chapasComp.map(c => {
+      const est = resumirEstoqueDaChapa(c.chapa, c.medidasLista, base.estoqueChapas);
+      const caixas = base.vinculos.filter(v => v.chapaNorm === c.chapaNorm);
+      const qtd2x = caixas.filter(v => v.qtdPorCaixa === 2).length;
+      return {
+        ...c,
+        est,
+        caixas,
+        qtd2x,
+        modelosSet: new Set(caixas.map(v => v.modeloBase))
+      };
+    });
+
+    let emComumTxt = '';
+    if (detalhes.length === 2) {
+      const comuns = [...detalhes[0].modelosSet].filter(m => detalhes[1].modelosSet.has(m));
+      if (comuns.length) {
+        emComumTxt = ` Elas compartilham **${comuns.length} modelo(s)** em comum (${comuns.slice(0, 5).join(', ')}${comuns.length > 5 ? '…' : ''}).`;
+      }
+    }
+
+    const resposta = `Comparativo entre as chapas ${detalhes.map(d => `**${d.chapa}**`).join(' vs ')}:${emComumTxt}`;
+    const colunas = ['Característica', ...detalhes.map(d => d.chapa)];
+    const linhas = [
+      ['Medida (mm)', ...detalhes.map(d => d.medidaTexto === 'A confirmar' ? 'A confirmar' : `${d.medidaTexto} mm`)],
+      ['Materiais', ...detalhes.map(d => d.materiais.length ? d.materiais.join(', ') : '-')],
+      ['Saldo (Pallets)', ...detalhes.map(d => d.est ? `${fmtQtd(d.est.totalPallets, 'pallet')} pallet` : 'Sem cadastro')],
+      ['QTD Chapas', ...detalhes.map(d => d.est && d.est.totalQtdChapas !== null ? d.est.totalQtdChapas.toLocaleString('pt-BR') : '-')],
+      ['Modelos de Caixa', ...detalhes.map(d => `${d.caixas.length} modelo(s)${d.qtd2x ? ` (${d.qtd2x} em 2x)` : ''}`)],
+      ['Exemplos de Caixas', ...detalhes.map(d => d.caixas.length ? d.caixas.slice(0, 4).map(v => v.modeloBase).join(', ') + (d.caixas.length > 4 ? '…' : '') : '-')]
+    ];
+
+    return {
+      ok: true,
+      resposta,
+      tabela: { colunas, linhas },
+      relatorio: {
+        titulo: `Comparativo de Chapas - ${detalhes.map(d => d.chapa).join(' vs ')}`,
+        subtitulo: `Consulta: "${perguntaOriginal}"`,
+        resumo: limparMarkdown(resposta),
+        colunas,
+        linhas
+      }
+    };
+  }
+
+  return {
+    ok: false,
+    resposta: 'Não identifiquei dois itens distintos para comparar. Tente, por exemplo: *"Compara a Sapelba com a Klabin"*, *"Compara a chapa N35 com a N45"*, *"Compara a faca N35 com a N30"* ou *"Compara estoque pardo e branco"*.'
+  };
+}
+
 function bateTermoExato(textoNorm, termoNorm) {
   if (!textoNorm || !termoNorm) return false;
   if (textoNorm === termoNorm) return true;
@@ -2278,54 +2700,41 @@ router.post('/feedback', async (req, res) => {
   }
 });
 
-// ==================== 5. CHAT INTERATIVO (ESTOQUE, CHAPA<->CAIXA, MEDIDAS & RELATÓRIOS) ====================
-router.post('/chat', async (req, res) => {
-  try {
-    const perguntaOriginal = String(req.body.pergunta || '').trim();
-    if (!perguntaOriginal) {
-      return res.status(400).json({ error: 'Digite uma pergunta para o assistente.' });
+// ==================== 5. CHAT INTERATIVO (ESTOQUE, CHAPA<->CAIXA, FACAS, COMPARATIVOS & 2 PERGUNTAS) ====================
+async function executarConsultaUnicaChat({ perguntaOriginal, user, metaShared, ctxRecente }) {
+  const req = { user };
+  const { sinonimosDb, fornecedores, categorias, insumos } = metaShared;
+  let q = normalizar(perguntaOriginal);
+
+  const sinonimosUsadosIds = [];
+  for (const sin of sinonimosDb) {
+    const escaped = sin.termo_origem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(`\\b${escaped}\\b`, 'g');
+    if (regex.test(q)) {
+      q = q.replace(regex, sin.termo_destino);
+      sinonimosUsadosIds.push(sin.id);
     }
+  }
+  for (const [errado, certo] of Object.entries(ALIASES_BASE)) {
+    q = q.replace(new RegExp(`\\b${errado}\\b`, 'g'), certo);
+  }
 
-    let q = normalizar(perguntaOriginal);
+  if (sinonimosUsadosIds.length) {
+    stocklyPool.query(
+      'UPDATE assistente_sinonimos SET usos = usos + 1 WHERE id IN (?)',
+      [sinonimosUsadosIds]
+    ).catch(() => { });
+  }
 
-    const [sinonimosDb] = await stocklyPool.query(
-      'SELECT id, termo_origem, termo_destino FROM assistente_sinonimos ORDER BY CHAR_LENGTH(termo_origem) DESC'
-    );
+  const querExcel = /\b(excel|xlsx|planilha|xls)\b/.test(q);
+  const querPdf = /\b(pdf)\b/.test(q);
+  const formatoSolicitado = querExcel ? 'excel' : (querPdf ? 'pdf' : null);
+  const querEstoqueGeral =
+    !/\bpedidos?\b/.test(q) &&
+    /\b(geral|todo|todos|tudo|completo|completa)\b/.test(q) &&
+    /\b(estoque|insumos|itens|chapas|relatorio|planilha|pdf|excel)\b/.test(q);
 
-    const sinonimosUsadosIds = [];
-    for (const sin of sinonimosDb) {
-      const escaped = sin.termo_origem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const regex = new RegExp(`\\b${escaped}\\b`, 'g');
-      if (regex.test(q)) {
-        q = q.replace(regex, sin.termo_destino);
-        sinonimosUsadosIds.push(sin.id);
-      }
-    }
-    for (const [errado, certo] of Object.entries(ALIASES_BASE)) {
-      q = q.replace(new RegExp(`\\b${errado}\\b`, 'g'), certo);
-    }
-
-    if (sinonimosUsadosIds.length) {
-      stocklyPool.query(
-        'UPDATE assistente_sinonimos SET usos = usos + 1 WHERE id IN (?)',
-        [sinonimosUsadosIds]
-      ).catch(() => { });
-    }
-
-    const querExcel = /\b(excel|xlsx|planilha|xls)\b/.test(q);
-    const querPdf = /\b(pdf)\b/.test(q);
-    const formatoSolicitado = querExcel ? 'excel' : (querPdf ? 'pdf' : null);
-    const querEstoqueGeral =
-      !/\bpedidos?\b/.test(q) &&
-      /\b(geral|todo|todos|tudo|completo|completa)\b/.test(q) &&
-      /\b(estoque|insumos|itens|chapas|relatorio|planilha|pdf|excel)\b/.test(q);
-
-    const [fornecedores] = await stocklyPool.query('SELECT id, nome FROM fornecedores WHERE ativo = 1');
-    const [categorias] = await stocklyPool.query('SELECT id, nome, slug FROM categorias_insumo WHERE ativo = 1');
-    const [insumos] = await stocklyPool.query('SELECT DISTINCT modelo FROM insumos WHERE ativo = 1');
-
-    const ctxRecente = await buscarContextoRecente(req.user?.id, 15);
-    const ctxEnt = ctxRecente?.entidades || {};
+  const ctxEnt = ctxRecente?.entidades || {};
 
     let fornecedorMatch = fornecedores.find(f => q.includes(normalizar(f.nome))) || null;
     let medidaMatch = extrairMedida(q);
@@ -2577,6 +2986,8 @@ router.post('/chat', async (req, res) => {
       intencao = 'AGRADECIMENTO';
     } else if (ehAjuda) {
       intencao = 'AJUDA';
+    } else if (detectarComparativo(q, fornecedores)) {
+      intencao = 'COMPARATIVO';
     } else if (perguntaFaca) {
       intencao = 'CONSULTA_FACA';
     } else if (perguntaMedidaChapa) {
@@ -2854,6 +3265,22 @@ router.post('/chat', async (req, res) => {
         `• **Sem estoque:** ${semEst} item(ns) | **Abaixo do mínimo:** ${comprar} item(ns)\n` +
         `• **Pedidos em aberto:** ${abertos}${atrasados > 0 ? ` (**${atrasados} atrasado(s)**)` : ' (todos no prazo)'}\n` +
         `Se quiser detalhar qualquer um desses pontos, é só mandar!`;
+    } else if (intencao === 'COMPARATIVO') {
+      const comp = await executarComparativo({
+        perguntaOriginal,
+        q,
+        fornecedores,
+        periodoMatch,
+        fornecedorMatch
+      });
+      resposta = comp.resposta;
+      if (comp.ok) {
+        tabela = comp.tabela || null;
+        imagens = comp.imagens || [];
+        relatorio = comp.relatorio || null;
+      } else {
+        respondida = 0;
+      }
     } else if (intencao === 'CONSULTA_FACA') {
       const facas = await carregarFacasEcoflow();
 
@@ -3094,7 +3521,7 @@ router.post('/chat', async (req, res) => {
             resposta = `Encontrei **${encontradas.length} faca(s)** no Ecoflow que batem com sua consulta:`;
           }
 
-          if (comFoto.length > 6) {
+          if (encontradas.length > 12 && comFoto.length > 6) {
             resposta += ` Exibindo 6 de ${comFoto.length} fotos disponíveis.`;
           }
 
@@ -3158,7 +3585,7 @@ router.post('/chat', async (req, res) => {
           };
         }
       }
-    } else if (intencao === 'MEDIDA_CHAPA') {} else if (intencao === 'MEDIDA_CHAPA') {
+    } else if (intencao === 'MEDIDA_CHAPA') {
       const base = await carregarBaseChapaCaixas();
       let encontradas = identificarChapasNaPergunta(q, base, medidaMatch);
 
@@ -4079,30 +4506,6 @@ router.post('/chat', async (req, res) => {
     if (!entidades.chapa) entidades.chapa = chapaSugerida || entidades.modelo || null;
     if (!entidades.caixa && caixaSugerida) entidades.caixa = caixaSugerida;
 
-    let chatLogId = null;
-    try {
-      const [logRes] = await stocklyPool.query(
-        `INSERT INTO assistente_chat_logs
-          (usuario_id, usuario_nome, pergunta, intencao, entidades_json, respondida,
-           resposta_texto, resposta_tabela_json, resposta_acoes_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          req.user.id,
-          req.user.nome,
-          perguntaOriginal,
-          intencao,
-          JSON.stringify(entidades),
-          respondida,
-          resposta,
-          tabela ? JSON.stringify(tabela) : null,
-          acoes.length ? JSON.stringify(acoes) : null
-        ]
-      );
-      chatLogId = logRes?.insertId || null;
-    } catch (e) {
-      console.warn('Aviso log chat:', e.message);
-    }
-
     const tipoCorrecaoSugerido =
       intencao === 'MEDIDA_CHAPA'
         ? 'MEDIDA_CHAPA'
@@ -4110,10 +4513,7 @@ router.post('/chat', async (req, res) => {
           ? 'CHAPA_CAIXAS'
           : (respondida === 0 && !podeEnsinarChapa ? 'SINONIMO' : 'RESPOSTA_DIRETA'));
 
-    agendarTreinoLeila('chat', 4000);
-
-    res.json({
-      chat_log_id: chatLogId,
+    return {
       intencao,
       entidades,
       resposta,
@@ -4123,6 +4523,7 @@ router.post('/chat', async (req, res) => {
       relatorio,
       formato_solicitado: relatorio ? formatoSolicitado : null,
       acoes,
+      respondida,
       pode_ensinar: respondida === 0 && !podeEnsinarChapa,
       pode_ensinar_chapa: podeEnsinarChapa,
       chapa_sugerida: chapaSugerida,
@@ -4135,6 +4536,136 @@ router.post('/chat', async (req, res) => {
         medida: entidades.medida || '',
         aprendizado_id: aprendizadoUsado?.id || null
       }
+    };
+}
+
+router.post('/chat', async (req, res) => {
+  try {
+    const perguntaOriginal = String(req.body.pergunta || '').trim();
+    if (!perguntaOriginal) {
+      return res.status(400).json({ error: 'Digite uma pergunta para o assistente.' });
+    }
+
+    const [[sinonimosDb], [fornecedores], [categorias], [insumos], ctxRecente] = await Promise.all([
+      stocklyPool.query('SELECT id, termo_origem, termo_destino FROM assistente_sinonimos ORDER BY CHAR_LENGTH(termo_origem) DESC'),
+      stocklyPool.query('SELECT id, nome FROM fornecedores WHERE ativo = 1'),
+      stocklyPool.query('SELECT id, nome, slug FROM categorias_insumo WHERE ativo = 1'),
+      stocklyPool.query('SELECT DISTINCT modelo FROM insumos WHERE ativo = 1'),
+      buscarContextoRecente(req.user?.id, 15)
+    ]);
+
+    const metaShared = { sinonimosDb, fornecedores, categorias, insumos };
+    const subPerguntas = dividirPerguntasCompostas(perguntaOriginal, fornecedores);
+
+    let resultadoFinal;
+
+    if (subPerguntas.length <= 1) {
+      resultadoFinal = await executarConsultaUnicaChat({
+        perguntaOriginal,
+        user: req.user,
+        metaShared,
+        ctxRecente
+      });
+    } else {
+      const r1 = await executarConsultaUnicaChat({
+        perguntaOriginal: subPerguntas[0],
+        user: req.user,
+        metaShared,
+        ctxRecente
+      });
+
+      const temEntidadeR1 = Boolean(
+        r1.entidades?.faca ||
+        r1.entidades?.facas_encontradas?.length ||
+        r1.entidades?.chapa ||
+        r1.entidades?.caixa ||
+        r1.entidades?.modelo ||
+        r1.entidades?.medida ||
+        r1.entidades?.fornecedor ||
+        r1.entidades?.categoria ||
+        r1.entidades?.chapas_encontradas?.length
+      );
+
+      const ctxParaSegunda = temEntidadeR1
+        ? { pergunta: subPerguntas[0], intencao: r1.intencao, entidades: r1.entidades }
+        : ctxRecente;
+
+      const r2 = await executarConsultaUnicaChat({
+        perguntaOriginal: subPerguntas[1],
+        user: req.user,
+        metaShared,
+        ctxRecente: ctxParaSegunda
+      });
+
+      const subRespostas = [
+        { indice: 1, pergunta: subPerguntas[0], ...r1 },
+        { indice: 2, pergunta: subPerguntas[1], ...r2 }
+      ];
+
+      const entidadesMescladas = {
+        ...r1.entidades,
+        ...Object.fromEntries(
+          Object.entries(r2.entidades || {}).filter(([, v]) =>
+            v !== null && v !== undefined && !(Array.isArray(v) && v.length === 0)
+          )
+        ),
+        multi_pergunta: true
+      };
+
+      const respostaCombinada =
+        `**1) ${subPerguntas[0]}**\n${r1.resposta}\n\n` +
+        `**2) ${subPerguntas[1]}**\n${r2.resposta}`;
+
+      resultadoFinal = {
+        intencao: 'MULTI_PERGUNTA',
+        entidades: entidadesMescladas,
+        resposta: respostaCombinada,
+        tabela: r1.tabela || r2.tabela || null,
+        imagens: [...(r1.imagens || []), ...(r2.imagens || [])].slice(0, 6),
+        fichas_facas: [...(r1.fichas_facas || []), ...(r2.fichas_facas || [])].slice(0, 12),
+        relatorio: r1.relatorio || r2.relatorio || null,
+        formato_solicitado: r1.formato_solicitado || r2.formato_solicitado || null,
+        acoes: [...(r1.acoes || []), ...(r2.acoes || [])],
+        respondida: (r1.respondida === 1 || r2.respondida === 1) ? 1 : 0,
+        pode_ensinar: r1.pode_ensinar && r2.pode_ensinar,
+        pode_ensinar_chapa: r1.pode_ensinar_chapa || r2.pode_ensinar_chapa,
+        chapa_sugerida: r2.chapa_sugerida || r1.chapa_sugerida || null,
+        encontrou_chapa: r1.encontrou_chapa || r2.encontrou_chapa,
+        pergunta_original: perguntaOriginal,
+        contexto_ensino: r2.respondida === 0 ? r2.contexto_ensino : r1.contexto_ensino,
+        sub_respostas: subRespostas
+      };
+    }
+
+    let chatLogId = null;
+    try {
+      const [logRes] = await stocklyPool.query(
+        `INSERT INTO assistente_chat_logs
+          (usuario_id, usuario_nome, pergunta, intencao, entidades_json, respondida,
+           resposta_texto, resposta_tabela_json, resposta_acoes_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          req.user?.id || null,
+          req.user?.nome || 'Equipe',
+          perguntaOriginal,
+          resultadoFinal.intencao,
+          JSON.stringify(resultadoFinal.entidades),
+          resultadoFinal.respondida,
+          resultadoFinal.resposta,
+          resultadoFinal.tabela ? JSON.stringify(resultadoFinal.tabela) : null,
+          resultadoFinal.acoes?.length ? JSON.stringify(resultadoFinal.acoes) : null
+        ]
+      );
+      chatLogId = logRes?.insertId || null;
+    } catch (e) {
+      console.warn('Aviso log chat:', e.message);
+    }
+
+    agendarTreinoLeila('chat', 4000);
+
+    res.json({
+      chat_log_id: chatLogId,
+      ...resultadoFinal
     });
   } catch (err) {
     console.error('Erro no chat do assistente:', err);

@@ -14,6 +14,28 @@ import pymysql
 ROOT_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT_DIR / ".env")
 
+VALORES_VAZIOS_FACA = {
+    "", "-", "--", "n/a", "na", "null", "none", "nenhum", "nenhuma",
+    "nao informado", "nao informada", "sem informacao", "a definir", "indefinido",
+}
+
+INTENCOES_CONVERSACIONAIS = (
+    "SAUDACAO",
+    "AGRADECIMENTO",
+    "AJUDA",
+    "QUEM_E_DAVID",
+    "QUEM_E_VOCE",
+    "COMO_ESTA",
+    "DESPEDIDA",
+    "HORA_DATA",
+    "PIADA",
+    "ELOGIO_CANTADA",
+    "DESCULPA",
+    "HUMOR_PROVOCACAO",
+    "HUMOR_TRABALHO",
+    "HUMOR_IA",
+)
+
 
 def norm_txt(s):
     s = unicodedata.normalize("NFD", str(s or ""))
@@ -35,6 +57,13 @@ def norm_pergunta_key(s):
     s = norm_busca(s)
     s = re.sub(r"[?!.,;:()\[\]{}\"'`´~^]+", " ", s)
     return re.sub(r"\s+", " ", s).strip()
+
+
+def limpar_campo_faca(val):
+    s = str(val if val is not None else "").strip()
+    if not s:
+        return ""
+    return "" if norm_txt(s) in VALORES_VAZIOS_FACA else s
 
 
 def split_modelos(s):
@@ -59,10 +88,6 @@ def parse_info_modelo(modelo_raw, observacao=""):
     return base, (2 if eh_2x else 1)
 
 
-def extrair_codigos_alfa(s):
-    return sorted(set(re.findall(r"[a-z]*\d+[a-z]*", norm_txt(s))))
-
-
 def parse_json_safe(val, fallback=None):
     if val is None:
         return fallback
@@ -72,6 +97,42 @@ def parse_json_safe(val, fallback=None):
         return json.loads(val)
     except Exception:
         return fallback
+
+
+def parse_chapas_faca(raw):
+    if raw is None:
+        return []
+    val = raw
+    if isinstance(raw, str):
+        s = limpar_campo_faca(raw)
+        if not s:
+            return []
+        if s.startswith("[") or s.startswith("{"):
+            val = parse_json_safe(s, split_modelos(s))
+        else:
+            val = split_modelos(s)
+    if isinstance(val, dict):
+        val = [val]
+    if not isinstance(val, list):
+        txt = limpar_campo_faca(val)
+        return [txt] if txt else []
+
+    out = []
+    for item in val:
+        if isinstance(item, str):
+            limpo = limpar_campo_faca(item)
+            if limpo:
+                out.append(limpo)
+        elif isinstance(item, dict):
+            for k in ("chapa", "nome", "modelo", "tamanho", "codigo", "medida"):
+                v = limpar_campo_faca(item.get(k))
+                if v:
+                    out.append(v)
+    return list(dict.fromkeys(out))
+
+
+def extrair_codigos_alfa(s):
+    return sorted(set(re.findall(r"[a-z]*\d+[a-z]*", norm_txt(s))))
 
 
 def connect_db(prefix=""):
@@ -88,9 +149,10 @@ def connect_db(prefix=""):
 
 
 def obter_dados_ecoflow():
-    """Busca fator de demanda (caderno_entregas) e catálogo de modelos (itens_catalogo) no Ecoflow."""
+    """Busca fator de demanda (caderno_entregas), itens_catalogo e facas no Ecoflow."""
     fator_demanda = 1.0
     itens_catalogo = []
+    facas_ecoflow = []
 
     try:
         eco = connect_db("ECOFLOW_")
@@ -124,11 +186,32 @@ def obter_dados_ecoflow():
                 itens_catalogo = [str(r["nome"]).strip() for r in cur.fetchall() if r.get("nome")]
             except Exception:
                 pass
+
+            try:
+                cur.execute("""
+                    SELECT categoria, modelo, tamanho_referencia, medida,
+                           versao, componente, configuracao, utilizacao, chapas_utilizadas
+                    FROM facas
+                """)
+                for r in cur.fetchall():
+                    facas_ecoflow.append({
+                        "categoria": limpar_campo_faca(r.get("categoria")),
+                        "modelo": limpar_campo_faca(r.get("modelo")),
+                        "tamanho_referencia": limpar_campo_faca(r.get("tamanho_referencia")),
+                        "medida": limpar_campo_faca(r.get("medida")),
+                        "versao": limpar_campo_faca(r.get("versao")),
+                        "componente": limpar_campo_faca(r.get("componente")),
+                        "configuracao": limpar_campo_faca(r.get("configuracao")),
+                        "utilizacao": limpar_campo_faca(r.get("utilizacao")),
+                        "chapas": parse_chapas_faca(r.get("chapas_utilizadas")),
+                    })
+            except Exception:
+                pass
         eco.close()
     except Exception:
         pass
 
-    return fator_demanda, itens_catalogo
+    return fator_demanda, itens_catalogo, facas_ecoflow
 
 
 def consolidar_aprendizado_modal(cur):
@@ -136,9 +219,11 @@ def consolidar_aprendizado_modal(cur):
     Lê aprovações e correções feitas pelo modal '?' da Leila:
     - Marca logs antigos equivalentes como respondidos (evita reprocessamento como erro);
     - Retorna vínculos removidos manualmente para não serem reinseridos na sincronização;
+    - Retorna medidas corrigidas (MEDIDA_CHAPA) para manter prioridade sobre o catálogo;
     - Contabiliza aprovações e correções ativas.
     """
     removidos_manual = set()
+    medidas_corrigidas = {}
     resumo = {"aprovacoes_total": 0, "correcoes_ativas": 0, "logs_sincronizados": 0}
 
     try:
@@ -146,10 +231,11 @@ def consolidar_aprendizado_modal(cur):
             SELECT id, pergunta_normalizada, status, tipo_correcao, dados_json, aprovacoes
             FROM assistente_aprendizado
             WHERE ativo = 1
+            ORDER BY atualizado_em ASC
         """)
         regras = cur.fetchall()
     except Exception:
-        return removidos_manual, resumo
+        return removidos_manual, medidas_corrigidas, resumo
 
     perguntas_resolvidas = set()
 
@@ -172,6 +258,11 @@ def consolidar_aprendizado_modal(cur):
                     base_mod, _ = parse_info_modelo(mod)
                     if base_mod:
                         removidos_manual.add((cn, norm_busca(base_mod)))
+
+        if st == "CORRIGIDA" and r.get("tipo_correcao") == "MEDIDA_CHAPA":
+            dados = parse_json_safe(r.get("dados_json"), {}) or {}
+            if dados.get("chapa") and dados.get("medida"):
+                medidas_corrigidas[norm_chapa(dados["chapa"])] = str(dados["medida"]).strip()
 
     # Atualiza assistente_chat_logs antigos que já foram corrigidos/aprovados
     if perguntas_resolvidas:
@@ -198,11 +289,12 @@ def consolidar_aprendizado_modal(cur):
         except Exception:
             pass
 
-    return removidos_manual, resumo
+    return removidos_manual, medidas_corrigidas, resumo
 
 
-def sincronizar_chapa_caixas(cur, removidos_manual=None):
+def sincronizar_chapa_caixas(cur, removidos_manual=None, medidas_corrigidas=None):
     removidos_manual = removidos_manual or set()
+    medidas_corrigidas = medidas_corrigidas or {}
     sincronizados = 0
 
     try:
@@ -232,7 +324,7 @@ def sincronizar_chapa_caixas(cur, removidos_manual=None):
             if not chapa_norm:
                 continue
 
-            medida_limpa = str(r.get("medida") or "").strip()
+            medida_limpa = medidas_corrigidas.get(chapa_norm) or str(r.get("medida") or "").strip()
 
             for mod_raw in split_modelos(r["chapa_modelos"]):
                 base_mod, qtd_por_caixa = parse_info_modelo(mod_raw)
@@ -287,8 +379,9 @@ def eh_sinonimo_auto_valido(origem, destino, palavras_genericas):
     return True
 
 
-def aprender_sinonimos_de_logs(cur, itens_ecoflow=None):
+def aprender_sinonimos_de_logs(cur, itens_ecoflow=None, facas_ecoflow=None):
     itens_ecoflow = itens_ecoflow or []
+    facas_ecoflow = facas_ecoflow or []
 
     cur.execute("SELECT nome FROM fornecedores WHERE ativo = 1")
     fornecedores = {
@@ -297,12 +390,20 @@ def aprender_sinonimos_de_logs(cur, itens_ecoflow=None):
         if r.get("nome")
     }
 
+    cur.execute("SELECT nome, slug FROM categorias_insumo WHERE ativo = 1")
+    categorias_norm = set()
+    for r in cur.fetchall():
+        if r.get("nome"):
+            categorias_norm.add(norm_txt(r["nome"]))
+        if r.get("slug"):
+            categorias_norm.add(norm_txt(r["slug"]).replace("-", " "))
+
     cur.execute("SELECT DISTINCT modelo, chapa_modelos FROM insumos WHERE ativo = 1")
-    termos_conhecidos = set(fornecedores.keys())
+    termos_conhecidos = set(fornecedores.keys()) | categorias_norm
     contagem_palavras_compostas = {}
     modelos_palavra_unica = {}
 
-    def registrar_termo_conhecido(texto):
+    def registrar_termo_conhecido(texto, permitir_auto=True):
         t_norm = norm_busca(texto)
         if not t_norm:
             return
@@ -311,7 +412,7 @@ def aprender_sinonimos_de_logs(cur, itens_ecoflow=None):
         if len(palavras) > 1:
             for p in set(palavras):
                 contagem_palavras_compostas[p] = contagem_palavras_compostas.get(p, 0) + 1
-        elif len(t_norm) >= 5 and not extrair_codigos_alfa(t_norm):
+        elif permitir_auto and len(t_norm) >= 5 and not extrair_codigos_alfa(t_norm):
             modelos_palavra_unica[t_norm] = "MATERIAL"
 
     for r in cur.fetchall():
@@ -338,8 +439,15 @@ def aprender_sinonimos_de_logs(cur, itens_ecoflow=None):
     for nome_eco in itens_ecoflow:
         registrar_termo_conhecido(nome_eco)
 
+    # Inclui vocabulário da tabela facas do Ecoflow (modelos, referências, componentes, chapas)
+    for faca in facas_ecoflow:
+        for campo in ("categoria", "modelo", "tamanho_referencia", "versao", "componente", "configuracao", "utilizacao"):
+            if faca.get(campo):
+                registrar_termo_conhecido(faca[campo], permitir_auto=False)
+        for ch in faca.get("chapas") or []:
+            registrar_termo_conhecido(ch, permitir_auto=False)
+
     # Qualquer palavra que apareça como prefixo/parte de 2+ modelos compostos é genérica
-    # (ex.: "maleta", "orbi", "bolo", "retangular", "quadrada", "conjugada", "separada")
     palavras_genericas = {
         p for p, cnt in contagem_palavras_compostas.items() if cnt >= 2
     }
@@ -351,14 +459,33 @@ def aprender_sinonimos_de_logs(cur, itens_ecoflow=None):
         "fornecedor", "fornecedores", "categoria", "categorias", "insumo",
         "insumos", "caixa", "caixas", "modelo", "modelos", "referencia",
         "relatorio", "planilha", "excel", "pdf", "geral", "hoje", "leila",
-        "maleta", "conjugada", "separada", "retangular", "quadrada",
+        "maleta", "conjugada", "separada", "retangular", "quadrada", "oitavada",
         "calzone", "balde", "combo", "stuffed", "alca", "cesta", "basica",
         "bolo", "pizza", "orbi", "nova", "forma", "farma", "pardo", "branco",
-        "fazem", "fazer", "produz", "produzir", "fabrica", "fabricar", "unidade"
+        "parda", "branca", "fazem", "fazer", "produz", "produzir", "fabrica",
+        "fabricar", "unidade",
+        # Vocabulário de facas
+        "faca", "facas", "plana", "planas", "rotativa", "rotativas",
+        "versao", "versoes", "componente", "componentes", "configuracao",
+        "utilizacao", "utiliza", "utilizam", "tampa", "fundo", "foto",
+        "fotos", "imagem", "imagens", "antigo", "antiga", "novo",
+        # Vocabulário de intervalos de data e comparativos
+        "semana", "semanas", "amanha", "ontem", "proximo", "proxima",
+        "proximos", "proximas", "ultimo", "ultima", "ultimos", "ultimas",
+        "passada", "passado", "atrasado", "atrasados", "atraso", "prazo",
+        "concluido", "concluidos", "cancelado", "cancelados", "entregue",
+        "entregues", "janeiro", "fevereiro", "marco", "abril", "junho",
+        "julho", "agosto", "setembro", "outubro", "novembro", "dezembro",
+        "compara", "comparar", "compare", "comparativo", "comparacao",
+        "diferenca", "versus", "melhor", "pior", "entre", "contra",
+        # Conversacional / personalidade e categorias no singular
+        "david", "namorada", "cachorra", "piada", "preguica", "sextou",
+        "segunda", "sexta", "aumento", "salario", "ferias", "tinta", "tintas",
+        "fita", "fitas", "filme", "stretch",
     }
-    palavras_bloqueadas = stopwords | palavras_genericas
+    palavras_bloqueadas = stopwords | palavras_genericas | categorias_norm
 
-    # Remove sinônimos PYTHON_AUTO antigos que violem a nova regra (ex.: maleta -> maleta m)
+    # Remove sinônimos PYTHON_AUTO antigos que violem as regras atuais
     limpos = 0
     try:
         cur.execute("""
@@ -391,11 +518,13 @@ def aprender_sinonimos_de_logs(cur, itens_ecoflow=None):
     if not chaves:
         return 0, limpos
 
-    cur.execute("""
+    ph_conv = ",".join(["%s"] * len(INTENCOES_CONVERSACIONAIS))
+    cur.execute(f"""
         SELECT pergunta FROM assistente_chat_logs
         WHERE respondida = 0
+          AND (intencao IS NULL OR intencao NOT IN ({ph_conv}))
         ORDER BY id DESC LIMIT 200
-    """)
+    """, INTENCOES_CONVERSACIONAIS)
 
     aprendidos = 0
     for row in cur.fetchall():
@@ -422,7 +551,7 @@ def aprender_sinonimos_de_logs(cur, itens_ecoflow=None):
 
 
 def treinar():
-    fator_demanda, itens_ecoflow = obter_dados_ecoflow()
+    fator_demanda, itens_ecoflow, facas_ecoflow = obter_dados_ecoflow()
     conn = connect_db("")
     insumos_atualizados = 0
     fornecedores_atualizados = 0
@@ -434,7 +563,7 @@ def treinar():
     try:
         with conn.cursor() as cur:
             # 0. Consolida aprovações/correções do modal '?' da Leila
-            removidos_manual, resumo_modal = consolidar_aprendizado_modal(cur)
+            removidos_manual, medidas_corrigidas, resumo_modal = consolidar_aprendizado_modal(cur)
 
             # 1. Lista todos os insumos ativos com a unidade de estoque da categoria
             cur.execute("""
@@ -480,11 +609,14 @@ def treinar():
             except Exception:
                 pass
 
-            # 3. Lote histórico de compra por insumo (mediana para evitar distorções)
+            # 3. Lote histórico de compra por insumo (ignora pedidos cancelados)
             cur.execute("""
-                SELECT insumo_id, qtd_pedida
-                FROM pedido_itens
-                WHERE qtd_pedida > 0 AND status_item <> 'CANCELADO'
+                SELECT pi.insumo_id, pi.qtd_pedida
+                FROM pedido_itens pi
+                JOIN pedidos_compra p ON p.id = pi.pedido_id
+                WHERE pi.qtd_pedida > 0
+                  AND pi.status_item <> 'CANCELADO'
+                  AND p.status <> 'CANCELADO'
             """)
             lotes = {}
             for r in cur.fetchall():
@@ -520,13 +652,18 @@ def treinar():
                 if r["insumo_id"] not in consumos:
                     consumos[r["insumo_id"]] = r
 
-            # 5. Prazo real e atrasos por fornecedor
+            # 5. Prazo real e atrasos por fornecedor (inclui entregas atrasadas E abertos já vencidos)
             cur.execute("""
                 SELECT f.id,
                        COALESCE(AVG(DATEDIFF(rec.primeira_entrega, p.data_pedido)), f.prazo_medio_dias, 10) AS prazo_real,
                        COUNT(p.id) AS total_pedidos,
-                       SUM(CASE WHEN p.previsao_entrega IS NOT NULL
-                                 AND rec.ultima_entrega > p.previsao_entrega THEN 1 ELSE 0 END) AS atrasados
+                       SUM(CASE
+                             WHEN p.previsao_entrega IS NOT NULL AND (
+                               (rec.ultima_entrega IS NOT NULL AND DATE(rec.ultima_entrega) > DATE(p.previsao_entrega))
+                               OR (p.status IN ('ABERTO', 'PARCIAL') AND DATE(p.previsao_entrega) < CURDATE())
+                             ) THEN 1
+                             ELSE 0
+                           END) AS atrasados
                 FROM fornecedores f
                 LEFT JOIN pedidos_compra p ON p.fornecedor_id = f.id AND p.status <> 'CANCELADO'
                 LEFT JOIN (
@@ -549,7 +686,8 @@ def treinar():
                        SUM(CASE WHEN pi.status_item = 'ENTREGUE' THEN 1 ELSE 0 END) AS completos
                 FROM pedido_itens pi
                 JOIN pedidos_compra p ON p.id = pi.pedido_id
-                WHERE pi.status_item IN ('ENTREGUE', 'SEM_SALDO')
+                WHERE p.status <> 'CANCELADO'
+                  AND pi.status_item IN ('ENTREGUE', 'SEM_SALDO')
                 GROUP BY p.fornecedor_id
             """)
             conf_map = {r["fornecedor_id"]: r for r in cur.fetchall()}
@@ -619,9 +757,11 @@ def treinar():
                 """, (iid, chapas_pallet, consumo_diario, lote_padrao, minimo_sug, len(r_list), amostras_cons))
                 insumos_atualizados += 1
 
-            # 7. Sincroniza Chapa -> Caixas (respeitando 2x e remoções) e aprende sinônimos seguros
-            chapa_caixas_sinc = sincronizar_chapa_caixas(cur, removidos_manual)
-            sinonimos_aprendidos, sinonimos_limpos = aprender_sinonimos_de_logs(cur, itens_ecoflow)
+            # 7. Sincroniza Chapa -> Caixas (respeitando 2x, remoções e medidas corrigidas) e aprende sinônimos seguros
+            chapa_caixas_sinc = sincronizar_chapa_caixas(cur, removidos_manual, medidas_corrigidas)
+            sinonimos_aprendidos, sinonimos_limpos = aprender_sinonimos_de_logs(
+                cur, itens_ecoflow, facas_ecoflow
+            )
 
         conn.commit()
         print(json.dumps({
@@ -632,6 +772,7 @@ def treinar():
             "sinonimos_auto_limpos": sinonimos_limpos,
             "chapa_caixas_sincronizadas": chapa_caixas_sinc,
             "itens_catalogo_ecoflow": len(itens_ecoflow),
+            "facas_ecoflow": len(facas_ecoflow),
             "aprovacoes_total": resumo_modal["aprovacoes_total"],
             "correcoes_ativas": resumo_modal["correcoes_ativas"],
             "logs_resolvidos": resumo_modal["logs_sincronizados"],
