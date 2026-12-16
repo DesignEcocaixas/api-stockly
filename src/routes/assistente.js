@@ -3,6 +3,11 @@ const ExcelJS = require('exceljs');
 const PDFDocument = require('pdfkit');
 const { stocklyPool, ecoflowPool } = require('../config/db');
 const { agendarTreinoLeila, executarTreinoAgora, getStatusTreino } = require('../services/leilaTrainer');
+const {
+  gerarVariacoesResposta,
+  gerarVariacoesEntidade,
+  escolherVariacaoSemRepetir
+} = require('../services/leilaVariacoes');
 
 const router = express.Router();
 
@@ -1007,7 +1012,7 @@ async function buscarAprendizadoDireto(perguntaOriginal, qExpandida) {
   try {
     const [regras] = await stocklyPool.query(`
       SELECT id, pergunta_original, pergunta_normalizada, palavras_chave,
-             resposta_corrigida, aprovacoes, usos
+             resposta_corrigida, dados_json, aprovacoes, usos
       FROM assistente_aprendizado
       WHERE ativo = 1
         AND status = 'CORRIGIDA'
@@ -2476,27 +2481,37 @@ router.post('/feedback', async (req, res) => {
         return res.status(400).json({ error: 'Informe a pergunta e a resposta correta para ensinar a Leila.' });
       }
 
+      const variacoesGeradas = gerarVariacoesResposta({
+        respostaBase: respCorrigida,
+        ehComparacao: intencao === 'COMPARATIVO'
+      });
+      const dadosRegra = {
+        origem: 'MODAL_FEEDBACK',
+        variacoes_resposta: variacoesGeradas
+      };
+
       await conn.query(`
         INSERT INTO assistente_aprendizado
           (chat_log_id, pergunta_original, pergunta_normalizada, palavras_chave, intencao,
-           status, tipo_correcao, resposta_anterior, resposta_corrigida,
+           status, tipo_correcao, resposta_anterior, resposta_corrigida, dados_json,
            criado_por_id, criado_por_nome, ativo)
-        VALUES (?, ?, ?, ?, ?, 'CORRIGIDA', 'RESPOSTA_DIRETA', ?, ?, ?, ?, 1)
+        VALUES (?, ?, ?, ?, ?, 'CORRIGIDA', 'RESPOSTA_DIRETA', ?, ?, ?, ?, ?, 1)
         ON DUPLICATE KEY UPDATE
           pergunta_original = VALUES(pergunta_original),
           palavras_chave = VALUES(palavras_chave),
           resposta_anterior = VALUES(resposta_anterior),
           resposta_corrigida = VALUES(resposta_corrigida),
+          dados_json = VALUES(dados_json),
           status = 'CORRIGIDA',
           ativo = 1,
           criado_por_id = VALUES(criado_por_id),
           criado_por_nome = VALUES(criado_por_nome)
       `, [
         chat_log_id || null, perguntaLimpa, perguntaNorm, chavesLimpas, intencao,
-        resposta_anterior || null, respCorrigida, userId, userNome
+        resposta_anterior || null, respCorrigida, JSON.stringify(dadosRegra), userId, userNome
       ]);
 
-      msgRetorno = 'Resposta corrigida e salva! Na próxima vez que perguntarem, a Leila já responde atualizado.';
+      msgRetorno = `Resposta salva com ${variacoesGeradas.length} variações orgânicas!`;
     } else if (tipo_correcao === 'CHAPA_CAIXAS') {
       const chapaCod = String(chapa || '').trim().toUpperCase().slice(0, 80);
       const chapaNorm = normChapa(chapaCod);
@@ -2699,6 +2714,138 @@ router.post('/feedback', async (req, res) => {
     conn.release();
   }
 });
+
+const LABEL_CLASSE_ENT = {
+  PESSOA: 'Pessoa',
+  ITEM: 'Item',
+  CHAPA: 'Chapa',
+  FACA: 'Faca',
+  FORNECEDOR: 'Fornecedor',
+  CATEGORIA: 'Categoria',
+  CONCEITO: 'Conceito',
+  REGRA: 'Regra'
+};
+
+const LABEL_RELACAO_ENT = {
+  USA: 'Usa',
+  PRODUZ: 'Produz',
+  PERTENCE_A: 'Pertence a',
+  FORNECE: 'Fornece',
+  EQUIVALE_A: 'Equivale a',
+  COMPARAVEL_COM: 'Comparável com',
+  RESPONSAVEL_POR: 'Responsável por',
+  CRIOU: 'Criou',
+  RELACIONADO_A: 'Relacionado a'
+};
+
+function formatarValorTipadoEntidade(tipoDado, valor) {
+  if (valor === null || valor === undefined || String(valor).trim() === '') return '-';
+  if (tipoDado === 'DATE') return fmtDataBR(valor) || String(valor);
+  if (tipoDado === 'NUMBER') {
+    const n = Number(String(valor).replace(',', '.'));
+    return Number.isFinite(n) ? n.toLocaleString('pt-BR') : String(valor);
+  }
+  return String(valor);
+}
+
+async function consultarEntidadeTreinada(perguntaOriginal, qExpandida, userId = 'global') {
+  try {
+    const [entidades] = await stocklyPool.query(`
+      SELECT *
+      FROM assistente_entidades
+      WHERE ativo = 1
+      ORDER BY CHAR_LENGTH(nome_normalizado) DESC
+    `);
+    if (!entidades.length) return null;
+
+    const pNorm = normPerguntaKey(perguntaOriginal);
+    const qNorm = normPerguntaKey(qExpandida);
+
+    const achadas = [];
+    for (const e of entidades) {
+      const chaves = [
+        e.nome_normalizado,
+        ...splitModelosLista(e.apelidos || '').map(normPerguntaKey)
+      ].filter(c => c && c.length >= 2);
+
+      let melhorLen = 0;
+      for (const ch of chaves) {
+        if (bateTermoExato(pNorm, ch) || bateTermoExato(qNorm, ch)) {
+          melhorLen = Math.max(melhorLen, ch.length);
+        }
+      }
+      if (melhorLen > 0) achadas.push({ len: melhorLen, entidade: e });
+    }
+
+    if (!achadas.length) return null;
+
+    achadas.sort((a, b) => b.len - a.len);
+    const escolhida = achadas[0].entidade;
+
+    const [assocs] = await stocklyPool.query(`
+      SELECT a.*,
+             eo.nome AS origem_nome, eo.classe AS origem_classe,
+             ed.nome AS destino_nome, ed.classe AS destino_classe
+      FROM assistente_associacoes a
+      JOIN assistente_entidades eo ON eo.id = a.entidade_origem_id AND eo.ativo = 1
+      JOIN assistente_entidades ed ON ed.id = a.entidade_destino_id AND ed.ativo = 1
+      WHERE a.entidade_origem_id = ? OR a.entidade_destino_id = ?
+      ORDER BY a.id ASC
+    `, [escolhida.id, escolhida.id]);
+
+    const classeLbl = LABEL_CLASSE_ENT[escolhida.classe] || escolhida.classe;
+    const subLbl = escolhida.subtipo ? ` (${escolhida.subtipo})` : '';
+    const valorFmt = formatarValorTipadoEntidade(escolhida.tipo_dado, escolhida.valor_padrao);
+
+    const linhasTabela = [
+      ['Classe / Tipo', `${classeLbl}${subLbl}`],
+      ['Tipagem', escolhida.tipo_dado],
+      ...(valorFmt !== '-' ? [['Valor / Data', valorFmt]] : [])
+    ];
+
+    const resumoAssocs = assocs.map(a => {
+      const relLbl = LABEL_RELACAO_ENT[a.tipo_relacao] || a.tipo_relacao;
+      const valRel = formatarValorTipadoEntidade(a.tipo_dado_relacao, a.valor_relacao);
+      const outro = a.entidade_origem_id === escolhida.id
+        ? `${relLbl} → **${a.destino_nome}**`
+        : `**${a.origem_nome}** → ${relLbl}`;
+      return valRel !== '-' ? `${outro} (${valRel})` : outro;
+    });
+
+    assocs.forEach(a => {
+      const relLbl = LABEL_RELACAO_ENT[a.tipo_relacao] || a.tipo_relacao;
+      const valRel = formatarValorTipadoEntidade(a.tipo_dado_relacao, a.valor_relacao);
+      const lado = a.entidade_origem_id === escolhida.id
+        ? `${relLbl} -> ${a.destino_nome}`
+        : `${a.origem_nome} -> ${relLbl}`;
+      linhasTabela.push(['Associação', valRel !== '-' ? `${lado} (${valRel})` : lado]);
+    });
+
+    const atributosEnt = parseJsonSafe(escolhida.atributos_json, {}) || {};
+    const variacoesEnt = !assocs.length && Array.isArray(atributosEnt.variacoes_resposta) && atributosEnt.variacoes_resposta.length
+      ? atributosEnt.variacoes_resposta
+      : gerarVariacoesEntidade({
+          nome: escolhida.nome,
+          classeLbl,
+          subtipo: escolhida.subtipo || '',
+          tipoDado: escolhida.tipo_dado,
+          valorFmt,
+          descricao: escolhida.descricao || '',
+          resumoAssocs
+        });
+
+    const texto = escolherVariacaoSemRepetir(`ent:${escolhida.id}`, variacoesEnt, userId);
+
+    return {
+      entidade: escolhida,
+      resposta: texto,
+      tabela: { colunas: ['Campo', 'Detalhe'], linhas: linhasTabela }
+    };
+  } catch (err) {
+    console.warn('Assistente: aviso ao consultar assistente_entidades:', err.message);
+    return null;
+  }
+}
 
 // ==================== 5. CHAT INTERATIVO (ESTOQUE, CHAPA<->CAIXA, FACAS, COMPARATIVOS & 2 PERGUNTAS) ====================
 async function executarConsultaUnicaChat({ perguntaOriginal, user, metaShared, ctxRecente }) {
@@ -3104,7 +3251,20 @@ async function executarConsultaUnicaChat({ perguntaOriginal, user, metaShared, c
     if (regraDireta) {
       intencao = 'APRENDIZADO_DIRETO';
       aprendizadoUsado = regraDireta;
-      resposta = regraDireta.resposta_corrigida;
+      const dadosRegra = parseJsonSafe(regraDireta.dados_json, {}) || {};
+      const variacoesSalvas = Array.isArray(dadosRegra.variacoes_resposta) && dadosRegra.variacoes_resposta.length
+        ? dadosRegra.variacoes_resposta
+        : gerarVariacoesResposta({
+            respostaBase: regraDireta.resposta_corrigida,
+            classe: dadosRegra.classe || null,
+            subtipo: dadosRegra.subtipo || null,
+            tipoDado: dadosRegra.tipo_dado || 'TEXT',
+            valorTipado: dadosRegra.valor_tipado || null,
+            entidadeNome: dadosRegra.entidade_nome || null,
+            ehComparacao: Boolean(dadosRegra.eh_comparacao)
+          });
+      resposta = escolherVariacaoSemRepetir(`regra:${regraDireta.id}`, variacoesSalvas, req.user?.id)
+        || regraDireta.resposta_corrigida;
       stocklyPool.query(
         'UPDATE assistente_aprendizado SET usos = usos + 1 WHERE id = ?',
         [regraDireta.id]
@@ -4333,6 +4493,13 @@ async function executarConsultaUnicaChat({ perguntaOriginal, user, metaShared, c
       }
 
       if (!where.length && !querEstoqueGeral) {
+        const entLab = await consultarEntidadeTreinada(perguntaOriginal, q, req.user?.id);
+        if (entLab) {
+          intencao = `ENTIDADE_${entLab.entidade.classe}`;
+          resposta = entLab.resposta;
+          tabela = entLab.tabela;
+          entidades.modelo = entLab.entidade.nome;
+        } else {
         const baseEco = await carregarBaseChapaCaixas();
         const fallbackEco = await buscarModeloNoCatalogoEcoflow(perguntaOriginal, q, baseEco);
 
@@ -4357,6 +4524,7 @@ async function executarConsultaUnicaChat({ perguntaOriginal, user, metaShared, c
             `Essa me pegou! Até tentei ler sua mente, mas o David ainda não instalou esse módulo. Clica em **Ensinar termo** abaixo ou me manda o nome do insumo, medida ou fornecedor.`,
             `Fiquei boiando nessa frase${chamarNome}... Se for gíria interna da produção, clica em **Ensinar termo** ali embaixo que eu aprendo na hora e ainda te agradeço!`
           ]);
+        }
         }
       } else {
         const [rows] = await stocklyPool.query(`
@@ -4663,9 +4831,19 @@ router.post('/chat', async (req, res) => {
 
     agendarTreinoLeila('chat', 4000);
 
+    const debugLab = req.body?.modo_lab ? {
+      intencao: resultadoFinal.intencao,
+      eh_comparacao: resultadoFinal.intencao === 'COMPARATIVO',
+      multi_pergunta: Boolean(resultadoFinal.entidades?.multi_pergunta),
+      usou_contexto: Boolean(resultadoFinal.entidades?.usou_contexto),
+      respondida: resultadoFinal.respondida === 1,
+      entidades: resultadoFinal.entidades || {}
+    } : undefined;
+
     res.json({
       chat_log_id: chatLogId,
-      ...resultadoFinal
+      ...resultadoFinal,
+      ...(debugLab ? { debug_lab: debugLab } : {})
     });
   } catch (err) {
     console.error('Erro no chat do assistente:', err);
@@ -4923,5 +5101,7 @@ router.post('/treinar', async (req, res) => {
     res.status(500).json({ error: 'Falha ao executar aprendizado em Python.' });
   }
 });
+
+router.use('/lab', require('./leilaLab'));
 
 module.exports = router;
