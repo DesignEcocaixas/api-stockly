@@ -33,7 +33,7 @@ router.get('/', async (req, res) => {
       JOIN fornecedores f ON f.id = p.fornecedor_id
       JOIN categorias_insumo c ON c.id = p.categoria_id
       ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
-      ORDER BY p.data_pedido DESC, p.id DESC
+      ORDER BY (p.ordem_exibicao IS NULL) ASC, p.ordem_exibicao ASC, p.data_pedido DESC, p.id DESC
     `, params);
 
     if (!pedidos.length) return res.json([]);
@@ -59,6 +59,80 @@ router.get('/', async (req, res) => {
   }
 });
 
+// Reordenar cards de compras (Drag & Drop)
+router.put('/reordenar', async (req, res) => {
+  const idsRaw = Array.isArray(req.body?.ids) ? req.body.ids : [];
+  const ids = Array.from(
+    new Set(idsRaw.map(v => Number(v)).filter(n => Number.isInteger(n) && n > 0))
+  );
+
+  if (ids.length < 2) {
+    return res.status(400).json({ error: 'Envie ao menos 2 pedidos para reordenar.' });
+  }
+
+  const conn = await stocklyPool.getConnection();
+  try {
+    await conn.beginTransaction();
+
+    const placeholders = ids.map(() => '?').join(',');
+    let [atuais] = await conn.query(
+      `SELECT id, ordem_exibicao FROM pedidos_compra WHERE id IN (${placeholders})`,
+      ids
+    );
+
+    const valores = atuais.map(r => r.ordem_exibicao);
+    const precisaNormalizar =
+      valores.some(v => v === null || v === undefined) ||
+      new Set(valores).size !== valores.length;
+
+    if (precisaNormalizar) {
+      await conn.query(`
+        UPDATE pedidos_compra p
+        JOIN (
+          SELECT id,
+                 ROW_NUMBER() OVER (
+                   ORDER BY (ordem_exibicao IS NULL) ASC, ordem_exibicao ASC, data_pedido DESC, id DESC
+                 ) AS seq
+          FROM pedidos_compra
+        ) ord ON ord.id = p.id
+        SET p.ordem_exibicao = ord.seq
+        WHERE p.id > 0
+      `);
+
+      [atuais] = await conn.query(
+        `SELECT id, ordem_exibicao FROM pedidos_compra WHERE id IN (${placeholders})`,
+        ids
+      );
+    }
+
+    const idsExistentes = new Set(atuais.map(r => Number(r.id)));
+    const idsValidos = ids.filter(id => idsExistentes.has(id));
+    const slotsOrdenados = atuais
+      .map(r => Number(r.ordem_exibicao))
+      .sort((a, b) => a - b);
+
+    const ordensAtualizadas = [];
+    for (let i = 0; i < idsValidos.length; i++) {
+      const id = idsValidos[i];
+      const novaOrdem = slotsOrdenados[i];
+      await conn.query(
+        'UPDATE pedidos_compra SET ordem_exibicao = ? WHERE id = ?',
+        [novaOrdem, id]
+      );
+      ordensAtualizadas.push({ id, ordem_exibicao: novaOrdem });
+    }
+
+    await conn.commit();
+    res.json({ ok: true, ordens: ordensAtualizadas });
+  } catch (err) {
+    await conn.rollback();
+    console.error('Erro ao reordenar pedidos de compra:', err);
+    res.status(500).json({ error: 'Não foi possível salvar a nova ordem dos pedidos.' });
+  } finally {
+    conn.release();
+  }
+});
+
 // Criar novo pedido com múltiplos itens
 router.post('/', async (req, res) => {
   const conn = await stocklyPool.getConnection();
@@ -70,10 +144,15 @@ router.post('/', async (req, res) => {
 
     await conn.beginTransaction();
 
+    const [[ordRow]] = await conn.query(
+      'SELECT COALESCE(MIN(ordem_exibicao), 1) - 1 AS prox_ordem FROM pedidos_compra'
+    );
+    const ordemInicial = Number(ordRow?.prox_ordem ?? 0);
+
     const [pedRes] = await conn.query(
-      `INSERT INTO pedidos_compra (fornecedor_id, categoria_id, data_pedido, previsao_entrega, observacao, criado_por)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [fornecedor_id, categoria_id, data_pedido, previsao_entrega || null, observacao || null, req.user.id]
+      `INSERT INTO pedidos_compra (fornecedor_id, categoria_id, data_pedido, previsao_entrega, observacao, criado_por, ordem_exibicao)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [fornecedor_id, categoria_id, data_pedido, previsao_entrega || null, observacao || null, req.user.id, ordemInicial]
     );
 
     const pedidoId = pedRes.insertId;
