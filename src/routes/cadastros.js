@@ -18,7 +18,34 @@ router.get('/meta', async (req, res) => {
     `);
     const [insumos] = await stocklyPool.query(`
       SELECT i.*, c.nome AS categoria, c.slug AS categoria_slug,
-             c.unidade_estoque, c.unidade_compra, c.usa_qualidade
+             c.unidade_estoque, c.unidade_compra, c.usa_qualidade,
+             COALESCE(
+               (SELECT GROUP_CONCAT(DISTINCT f.nome ORDER BY f.nome SEPARATOR ', ')
+                FROM estoque_saldos es
+                JOIN fornecedores f ON f.id = es.fornecedor_id AND f.ativo = 1
+                WHERE es.insumo_id = i.id),
+               (SELECT GROUP_CONCAT(DISTINCT f2.nome ORDER BY f2.nome SEPARATOR ', ')
+                FROM pedido_itens pi
+                JOIN pedidos_compra p ON p.id = pi.pedido_id AND p.status <> 'CANCELADO'
+                JOIN fornecedores f2 ON f2.id = p.fornecedor_id AND f2.ativo = 1
+                WHERE pi.insumo_id = i.id)
+             ) AS fornecedores,
+             COALESCE(
+               (SELECT es.fornecedor_id
+                FROM estoque_saldos es
+                JOIN fornecedores f ON f.id = es.fornecedor_id AND f.ativo = 1
+                WHERE es.insumo_id = i.id
+                ORDER BY es.id ASC
+                LIMIT 1),
+               (SELECT p.fornecedor_id
+                FROM pedido_itens pi
+                JOIN pedidos_compra p ON p.id = pi.pedido_id AND p.status <> 'CANCELADO'
+                JOIN fornecedores f2 ON f2.id = p.fornecedor_id AND f2.ativo = 1
+                WHERE pi.insumo_id = i.id
+                ORDER BY p.data_pedido DESC, p.id DESC
+                LIMIT 1)
+             ) AS fornecedor_id,
+             (SELECT COUNT(*) FROM estoque_saldos es WHERE es.insumo_id = i.id) AS qtd_registros_estoque
       FROM insumos i
       JOIN categorias_insumo c ON c.id = i.categoria_id
       WHERE i.ativo = 1
@@ -159,14 +186,27 @@ router.post('/insumos', async (req, res) => {
 });
 
 router.put('/insumos/:id', async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { categoria_id, modelo, medida, material, chapa_modelos } = req.body;
-    if (!categoria_id || !modelo?.trim()) {
-      return res.status(400).json({ error: 'Informe categoria e modelo.' });
-    }
+  const { id } = req.params;
+  const { categoria_id, modelo, medida, material, chapa_modelos } = req.body;
+  if (!categoria_id || !modelo?.trim()) {
+    return res.status(400).json({ error: 'Informe categoria e modelo.' });
+  }
 
-    await stocklyPool.query(
+  const temCampoFornecedor = Object.prototype.hasOwnProperty.call(req.body, 'fornecedor_id');
+  const fornRaw = req.body.fornecedor_id;
+  const fornecedorId = fornRaw !== '' && fornRaw !== null && fornRaw !== undefined
+    ? Number(fornRaw)
+    : null;
+
+  if (temCampoFornecedor && fornecedorId !== null && (!Number.isInteger(fornecedorId) || fornecedorId <= 0)) {
+    return res.status(400).json({ error: 'Fornecedor inválido.' });
+  }
+
+  const conn = await stocklyPool.getConnection();
+  try {
+    await conn.beginTransaction();
+
+    await conn.query(
       `UPDATE insumos
        SET categoria_id = ?, modelo = ?, medida = ?, material = ?, chapa_modelos = ?
        WHERE id = ?`,
@@ -179,13 +219,49 @@ router.put('/insumos/:id', async (req, res) => {
         id
       ]
     );
-    res.json({ message: 'Insumo atualizado.' });
+
+    let message = 'Insumo atualizado.';
+
+    if (temCampoFornecedor) {
+      const [saldos] = await conn.query(
+        'SELECT id, fornecedor_id FROM estoque_saldos WHERE insumo_id = ? FOR UPDATE',
+        [id]
+      );
+
+      if (saldos.length === 0) {
+        if (fornecedorId !== null) {
+          await conn.query(
+            `INSERT INTO estoque_saldos
+              (insumo_id, fornecedor_id, saldo_atual, estoque_minimo, atualizado_por)
+             VALUES (?, ?, 0, 1, ?)`,
+            [Number(id), fornecedorId, req.user.id]
+          );
+          message = 'Insumo atualizado e vinculado ao Estoque.';
+        }
+      } else if (saldos.length === 1) {
+        const atualForn = saldos[0].fornecedor_id !== null ? Number(saldos[0].fornecedor_id) : null;
+        if (atualForn !== fornecedorId) {
+          await conn.query(
+            'UPDATE estoque_saldos SET fornecedor_id = ?, atualizado_por = ? WHERE id = ?',
+            [fornecedorId, req.user.id, saldos[0].id]
+          );
+        }
+      } else {
+        message = 'Insumo atualizado. Como há mais de um registro no Estoque, os fornecedores não foram alterados.';
+      }
+    }
+
+    await conn.commit();
+    res.json({ message });
   } catch (err) {
+    await conn.rollback();
     if (err.code === 'ER_DUP_ENTRY') {
       return res.status(409).json({ error: 'Já existe um insumo igual cadastrado.' });
     }
     console.error('Erro editar insumo:', err);
     res.status(500).json({ error: 'Erro ao atualizar insumo.' });
+  } finally {
+    conn.release();
   }
 });
 
