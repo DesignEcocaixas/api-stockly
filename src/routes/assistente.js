@@ -5,6 +5,7 @@ const { stocklyPool, ecoflowPool } = require('../config/db');
 const { agendarTreinoLeila, executarTreinoAgora, getStatusTreino } = require('../services/leilaTrainer');
 const {
   gerarVariacoesResposta,
+  resolverVariacoesParaUso,
   gerarVariacoesEntidade,
   escolherVariacaoSemRepetir
 } = require('../services/leilaVariacoes');
@@ -31,6 +32,12 @@ const normChapa = (txt = '') =>
 const splitModelosLista = (str = '') =>
   String(str || '')
     .split(/,\s+(?=\S)|,(?!\d)|[;\n]+/)
+    .map(m => m.trim())
+    .filter(Boolean);
+
+const splitFrasesPorLinha = (str = '') =>
+  String(str || '')
+    .split(/[\r\n]+/)
     .map(m => m.trim())
     .filter(Boolean);
 
@@ -1424,12 +1431,14 @@ async function buscarAprendizadoDireto(perguntaOriginal, qExpandida) {
       }
     }
 
-    // 2. Match explícito pelas palavras-chave / variações ensinadas
+    // 2. Match explícito pelas palavras-chave / variações ensinadas (1 frase por linha, preservando vírgulas)
     for (const r of regras) {
       if (!r.palavras_chave) continue;
-      const frases = splitModelosLista(r.palavras_chave).map(normPerguntaKey).filter(Boolean);
+      const frases = splitFrasesPorLinha(r.palavras_chave).map(normPerguntaKey).filter(Boolean);
       for (const frase of frases) {
-        if (frase.length >= 3 && (bateTermoExato(pOrigNorm, frase) || bateTermoExato(pExpNorm, frase))) {
+        const matchExatoCurto = frase.length >= 2 && (pOrigNorm === frase || pExpNorm === frase);
+        const matchTrecho = frase.length >= 3 && (bateTermoExato(pOrigNorm, frase) || bateTermoExato(pExpNorm, frase));
+        if (matchExatoCurto || matchTrecho) {
           return r;
         }
       }
@@ -2867,7 +2876,8 @@ router.post('/feedback', async (req, res) => {
 
     if (tipo_correcao === 'RESPOSTA_DIRETA') {
       const respCorrigida = String(resposta_corrigida || '').trim();
-      const chavesLimpas = String(palavras_chave || '').trim() || null;
+      const chavesLista = splitFrasesPorLinha(palavras_chave);
+      const chavesLimpas = chavesLista.length ? chavesLista.join('\n') : null;
 
       if (!perguntaNorm || !respCorrigida) {
         await conn.rollback();
@@ -2875,6 +2885,8 @@ router.post('/feedback', async (req, res) => {
       }
 
       const variacoesGeradas = gerarVariacoesResposta({
+        pergunta: perguntaLimpa,
+        intencao,
         respostaBase: respCorrigida,
         ehComparacao: intencao === 'COMPARATIVO'
       });
@@ -3657,23 +3669,25 @@ async function executarConsultaUnicaChat({ perguntaOriginal, user, metaShared, c
     let caixaSugerida = '';
     let aprendizadoUsado = null;
 
-    // Verifica primeiro se já existe uma resposta corrigida/ensinada diretamente para essa pergunta
+   // Verifica primeiro se já existe uma resposta corrigida/ensinada diretamente para essa pergunta
     const regraDireta = await buscarAprendizadoDireto(perguntaOriginal, q);
     if (regraDireta) {
+      const intencaoDetectada = intencao;
       intencao = 'APRENDIZADO_DIRETO';
       aprendizadoUsado = regraDireta;
       const dadosRegra = parseJsonSafe(regraDireta.dados_json, {}) || {};
-      const variacoesSalvas = Array.isArray(dadosRegra.variacoes_resposta) && dadosRegra.variacoes_resposta.length
-        ? dadosRegra.variacoes_resposta
-        : gerarVariacoesResposta({
-            respostaBase: regraDireta.resposta_corrigida,
-            classe: dadosRegra.classe || null,
-            subtipo: dadosRegra.subtipo || null,
-            tipoDado: dadosRegra.tipo_dado || 'TEXT',
-            valorTipado: dadosRegra.valor_tipado || null,
-            entidadeNome: dadosRegra.entidade_nome || null,
-            ehComparacao: Boolean(dadosRegra.eh_comparacao)
-          });
+      const variacoesSalvas = resolverVariacoesParaUso({
+        variacoesSalvas: dadosRegra.variacoes_resposta,
+        pergunta: regraDireta.pergunta_original || perguntaOriginal,
+        intencao: intencaoDetectada,
+        respostaBase: regraDireta.resposta_corrigida,
+        classe: dadosRegra.classe || null,
+        subtipo: dadosRegra.subtipo || null,
+        tipoDado: dadosRegra.tipo_dado || 'TEXT',
+        valorTipado: dadosRegra.valor_tipado || null,
+        entidadeNome: dadosRegra.entidade_nome || null,
+        ehComparacao: Boolean(dadosRegra.eh_comparacao)
+      });
       resposta = escolherVariacaoSemRepetir(`regra:${regraDireta.id}`, variacoesSalvas, req.user?.id)
         || regraDireta.resposta_corrigida;
       stocklyPool.query(

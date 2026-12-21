@@ -12,7 +12,41 @@ const PALAVRAS_MINUSCULAS_INICIO = new Set([
   'pode', 'podem', 'deve', 'devem', 'quando', 'caso', 'se', 'toda', 'todo', 'todos', 'todas'
 ]);
 
+const INTENCOES_CONVERSACIONAIS = new Set([
+  'SAUDACAO',
+  'AGRADECIMENTO',
+  'AJUDA',
+  'QUEM_E_DAVID',
+  'QUEM_E_VOCE',
+  'COMO_ESTA',
+  'DESPEDIDA',
+  'HORA_DATA',
+  'PIADA',
+  'ELOGIO_CANTADA',
+  'DESCULPA',
+  'HUMOR_PROVOCACAO',
+  'HUMOR_TRABALHO',
+  'HUMOR_IA'
+]);
+
+const RX_PREFIXO_CONSULTA = /^(?:Pelo que aprendi(?: com a equipe| por aqui)?|Anotado (?:aqui no meu cadastro|na minha mem[oó]ria|no meu radar de compras|na minha base de regras|na agenda do Stockly)|Conferi (?:aqui e [eé] o seguinte|na minha base e [eé] o seguinte|a data registrada)|Sobre (?:isso|esse fornecedor|essa data|\*\*)|Pelo que t[aá] (?:registrado|salvo)|De acordo com|Na opera[cç][aã]o,|Pelo nosso padr[aã]o|Falando nisso|Aqui no time funciona assim|Pela regra que aprendi|No padr[aã]o da opera[cç][aã]o|Seguindo o combinado|[EÉ] assim que a gente trabalha|Pelo cronograma salvo|Pelo que tenho (?:marcado|registrado)|Pelo hist[oó]rico que tenho salvo|Fazendo esse comparativo|Colocando lado a lado|Comparando os dois pontos|Na pr[aá]tica)[:\s—-]+/i;
+
 const ultimoIndiceUsado = new Map();
+
+function normalizarTxt(txt = '') {
+  return String(txt || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function capitalizarPrimeira(txt = '') {
+  const s = String(txt || '').trim();
+  if (!s) return '';
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
 
 function ajustarPontoFinal(txt = '') {
   const s = String(txt || '').trim();
@@ -51,7 +85,97 @@ function deduplicarVariacoes(lista = [], limite = 8) {
   return out;
 }
 
+function ehTextoConversacional({ pergunta = '', respostaBase = '', intencao = null, classe = null } = {}) {
+  const classeUp = String(classe || '').toUpperCase();
+  const intUp = String(intencao || '').toUpperCase();
+  if (['CONVERSA', 'SAUDACAO', 'SOCIAL'].includes(classeUp)) return true;
+  if (INTENCOES_CONVERSACIONAIS.has(intUp)) return true;
+
+  const rNorm = normalizarTxt(respostaBase);
+  const pNorm = normalizarTxt(pergunta).replace(/[!?.,;:]+/g, ' ').replace(/\s+/g, ' ').trim();
+
+  // Resposta começa com cumprimento, despedida, agradecimento ou fala casual
+  if (/^(ola|oi|opa|e\s*ai|eai|fala|salve|hey|bom\s+dia|boa\s+tarde|boa\s+noite|tudo\s+(?:bem|bom|certo)|prazer|por\s+nada|imagina|disponha|tchau|xau|ate\s+(?:logo|mais|amanha)|relaxa|tranquilo|desculp[ae]|obrigad[oa]|valeu)\b/.test(rNorm)) {
+    return true;
+  }
+
+  // Pergunta puramente conversacional (sem termos de estoque/produtos)
+  if (
+    pNorm &&
+    !/\b(estoque|chapa|faca|caixa|pedido|fornecedor|pallet|relatorio|medida|saldo|minimo|insumo)\b/.test(pNorm) &&
+    /^(?:oi|ola|opa|e\s*ai|eai|fala|salve|hey|bom\s+dia|boa\s+tarde|boa\s+noite|tudo\s+bem|tudo\s+bom|tudo\s+certo|como\s+vai|como\s+(?:voce|vc)\s+(?:esta|ta)|obrigad[oa]|obg|valeu|vlw|tchau|xau|ate\s+(?:logo|mais|amanha)|desculp[ae]|foi\s+mal|blz|beleza)(?:\s+(?:leila|amiga|tudo\s+bem|tudo\s+bom|tudo\s+certo|como\s+vai|demais|mesmo))?$/.test(pNorm)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function gerarVariacoesConversacionais(respostaBase = '', manuais = []) {
+  const base = String(respostaBase || '').trim();
+  const candidatas = [];
+  if (base) candidatas.push(base);
+  manuais.forEach(m => candidatas.push(String(m || '').trim()));
+
+  if (!base) return deduplicarVariacoes(candidatas, 8);
+
+  // 1. Variações naturais de abertura (saudação)
+  const aberturas = [base];
+  const mOlaTurno = base.match(/^Ol[aá],?\s+(bom\s+dia|boa\s+tarde|boa\s+noite)([\s\S]*)$/i);
+  const mOiTurno = base.match(/^Oi,?\s+(bom\s+dia|boa\s+tarde|boa\s+noite)([\s\S]*)$/i);
+  const mTurnoSolo = base.match(/^(bom\s+dia|boa\s+tarde|boa\s+noite)([\s\S]*)$/i);
+
+  if (mOlaTurno) {
+    const turno = mOlaTurno[1].toLowerCase();
+    const resto = mOlaTurno[2];
+    aberturas.push(`${capitalizarPrimeira(turno)}${resto}`);
+    aberturas.push(`Oi, ${turno}${resto}`);
+  } else if (mOiTurno) {
+    const turno = mOiTurno[1].toLowerCase();
+    const resto = mOiTurno[2];
+    aberturas.push(`${capitalizarPrimeira(turno)}${resto}`);
+    aberturas.push(`Olá, ${turno}${resto}`);
+  } else if (mTurnoSolo) {
+    const turno = mTurnoSolo[1].toLowerCase();
+    const resto = mTurnoSolo[2];
+    aberturas.push(`Olá, ${turno}${resto}`);
+    aberturas.push(`Oi, ${turno}${resto}`);
+  } else if (/^Ol[aá]\b/i.test(base)) {
+    aberturas.push(base.replace(/^Ol[aá]\b/i, 'Oi'));
+  } else if (/^Oi\b/i.test(base)) {
+    aberturas.push(base.replace(/^Oi\b/i, 'Olá'));
+  } else if (/^Por nada\b/i.test(base)) {
+    aberturas.push(base.replace(/^Por nada\b/i, 'Imagina'));
+    aberturas.push(base.replace(/^Por nada\b/i, 'Disponha'));
+  } else if (/^Imagina\b/i.test(base)) {
+    aberturas.push(base.replace(/^Imagina\b/i, 'Por nada'));
+    aberturas.push(base.replace(/^Imagina\b/i, 'Disponha'));
+  }
+
+  // 2. Variações naturais de "Tudo bem?" e "Como posso te ajudar?"
+  for (const txt of aberturas) {
+    candidatas.push(txt);
+
+    if (/\bTudo bem\?/i.test(txt)) {
+      candidatas.push(txt.replace(/\bTudo bem\?/i, 'Tudo certo?'));
+      candidatas.push(txt.replace(/\bTudo bem\?/i, 'Tudo certo por aí?'));
+    }
+
+    if (/\bComo posso te ajudar\?/i.test(txt)) {
+      candidatas.push(txt.replace(/\bComo posso te ajudar\?/i, 'Em que posso te ajudar?'));
+      candidatas.push(txt.replace(/\bComo posso te ajudar\?/i, 'No que posso te ajudar hoje?'));
+    } else if (/\bEm que posso te ajudar\?/i.test(txt)) {
+      candidatas.push(txt.replace(/\bEm que posso te ajudar\?/i, 'Como posso te ajudar?'));
+      candidatas.push(txt.replace(/\bEm que posso te ajudar\?/i, 'No que posso te ajudar hoje?'));
+    }
+  }
+
+  return deduplicarVariacoes(candidatas, 6);
+}
+
 function gerarVariacoesResposta({
+  pergunta = '',
+  intencao = null,
   respostaBase = '',
   classe = null,
   subtipo = null,
@@ -61,7 +185,6 @@ function gerarVariacoesResposta({
   ehComparacao = false,
   variacoesManuais = []
 } = {}) {
-  const base = ajustarPontoFinal(respostaBase);
   const manuais = Array.isArray(variacoesManuais)
     ? variacoesManuais.map(v => String(v || '').trim()).filter(Boolean)
     : String(variacoesManuais || '')
@@ -69,6 +192,12 @@ function gerarVariacoesResposta({
         .map(v => v.trim())
         .filter(Boolean);
 
+  // Interações sociais/conversacionais: nunca aplicar prefixos de consulta de dados
+  if (!ehComparacao && ehTextoConversacional({ pergunta, respostaBase, intencao, classe })) {
+    return gerarVariacoesConversacionais(respostaBase, manuais);
+  }
+
+  const base = ajustarPontoFinal(respostaBase);
   if (!base && !manuais.length) return [];
 
   const candidatas = [];
@@ -151,6 +280,47 @@ function gerarVariacoesResposta({
   return deduplicarVariacoes(candidatas, 8);
 }
 
+// Limpa variações antigas com prefixos de consulta em regras conversacionais já salvas no banco
+function resolverVariacoesParaUso({
+  variacoesSalvas = [],
+  pergunta = '',
+  intencao = null,
+  respostaBase = '',
+  classe = null,
+  subtipo = null,
+  tipoDado = 'TEXT',
+  valorTipado = null,
+  entidadeNome = null,
+  ehComparacao = false
+} = {}) {
+  const salvas = Array.isArray(variacoesSalvas)
+    ? variacoesSalvas.map(v => String(v || '').trim()).filter(Boolean)
+    : [];
+
+  const conversacional = !ehComparacao && ehTextoConversacional({ pergunta, respostaBase, intencao, classe });
+
+  if (salvas.length) {
+    if (!conversacional) return salvas;
+
+    const limpas = salvas.filter(v => !RX_PREFIXO_CONSULTA.test(v));
+    // Se alguma variação antiga tinha prefixo artificial, regenera no formato conversacional limpo
+    if (limpas.length === salvas.length) return limpas;
+    return gerarVariacoesConversacionais(respostaBase, limpas);
+  }
+
+  return gerarVariacoesResposta({
+    pergunta,
+    intencao,
+    respostaBase,
+    classe,
+    subtipo,
+    tipoDado,
+    valorTipado,
+    entidadeNome,
+    ehComparacao
+  });
+}
+
 function gerarVariacoesEntidade({
   nome = '',
   classeLbl = 'Item',
@@ -216,7 +386,9 @@ function escolherVariacaoSemRepetir(chave, variacoes = [], userId = 'global') {
 }
 
 module.exports = {
+  ehTextoConversacional,
   gerarVariacoesResposta,
+  resolverVariacoesParaUso,
   gerarVariacoesEntidade,
   escolherVariacaoSemRepetir
 };
