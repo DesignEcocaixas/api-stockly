@@ -206,6 +206,393 @@ function extrairMedida(texto) {
   };
 }
 
+function parseNumeroPt(raw, sufixo = '') {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+
+  let val;
+  if (/^\d{1,3}(\.\d{3})+$/.test(s)) {
+    val = Number(s.replace(/\./g, ''));
+  } else if (/^\d{1,3}(\.\d{3})+,\d+$/.test(s)) {
+    val = Number(s.replace(/\./g, '').replace(',', '.'));
+  } else {
+    val = Number(s.replace(',', '.'));
+  }
+
+  if (!Number.isFinite(val)) return null;
+  const suf = String(sufixo || '').trim().toLowerCase();
+  if (suf === 'mil' || suf === 'k') val *= 1000;
+  return val;
+}
+
+const LABEL_STATUS_ESTOQUE = {
+  SEM_ESTOQUE: 'Sem Estoque',
+  COMPRAR: 'Comprar',
+  OK: 'OK'
+};
+
+function extrairFiltrosEstoque(qNorm = '') {
+  // Remove medidas tipo "417 x 725" para não confundir com valores de saldo/chapas
+  const q = String(qNorm || '')
+    .replace(/\b\d{2,4}\s*(?:x|por|\*)\s*\d{2,4}\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const NUM = '(\\d+(?:[.,]\\d+)?(?:\\.\\d{3})?)\\s*(mil|k)?';
+  const UNID_SALDO = '(?:pallets?|paletes?|rolos?|baldes?|unidades?|un\\.?|litros?|kg|kilos?|quilos?|pacotes?|fardos?|galoes|galao|latas?|tubos?|bobinas?|caixas?)';
+
+  const statusSet = new Set();
+  const condicoes = []; // { sql, params, label }
+  const labels = [];
+
+  // ---------- 1. FILTRO DE STATUS (SEM_ESTOQUE | COMPRAR | OK) ----------
+  const querSemEstoque = /\b(sem[\s_-]+estoque|zerad[oa]s?|esgotad[oa]s?|em\s+falta|faltando|acabou|sem\s+saldo)\b/.test(q);
+  const querComprar = /\b(status\s+(?:de\s+|para\s+)?comprar|com\s+status\s+comprar|para\s+comprar|precisa(?:ndo)?\s+comprar|estoque\s+baixo|baixo\s+estoque|comprar|repor|reposicao)\b/.test(q);
+  const querAbaixoMin = /\babaixo\s+do\s+minimo\b/.test(q);
+  const querAlertas = /\b(alertas?|em\s+alerta|critic[oa]s?)\b/.test(q);
+  const querStatusOk = /\b((?:status|situacao|alerta|estoque)\s+(?:esta\s+|estao\s+|como\s+|igual\s+a\s+)?ok|(?:apenas|so|somente|os|itens|chapas)\s+ok|estao\s+ok|estejam\s+ok|em\s+dia|norma(?:l|is)|estave(?:l|is))\b/.test(q);
+  const querAcimaMin = /\bacima\s+do\s+minimo\b/.test(q);
+
+  if (querSemEstoque) statusSet.add('SEM_ESTOQUE');
+  if (querComprar || querAbaixoMin) statusSet.add('COMPRAR');
+  if (querAlertas) {
+    statusSet.add('SEM_ESTOQUE');
+    statusSet.add('COMPRAR');
+  }
+  if (querStatusOk) statusSet.add('OK');
+
+  const statusList = Array.from(statusSet);
+  if (statusList.length) {
+    labels.push(`Status: ${statusList.map(s => LABEL_STATUS_ESTOQUE[s] || s).join(' / ')}`);
+  }
+
+  // Comparações relativas entre Saldo e Mínimo
+  if (querAcimaMin) {
+    condicoes.push({ sql: 'v.saldo_atual > v.estoque_minimo', params: [], label: 'Saldo > Mínimo' });
+    labels.push('Saldo acima do mínimo');
+  }
+  if (/\bsaldo\s+(?:igual\s+ao|no)\s+minimo\b/.test(q)) {
+    condicoes.push({ sql: 'v.saldo_atual = v.estoque_minimo', params: [], label: 'Saldo = Mínimo' });
+    labels.push('Saldo igual ao mínimo');
+  }
+
+  // ---------- 2. FILTRO DE QUANTIDADE DE CHAPAS (v.qtd_chapas) ----------
+  let chapasMatched = false;
+  const rxChapasRange1 = new RegExp(`\\b(?:(?:qtd\\.?|quantidade)\\s+(?:de\\s+)?chapas?\\s+)?(?:entre|de)\\s+${NUM}\\s+(?:e|a|ate)\\s+${NUM}\\s+chapas?\\b`);
+  const rxChapasRange2 = new RegExp(`\\b(?:qtd\\.?|quantidade)\\s+(?:de\\s+)?chapas?\\s+(?:entre|de)\\s+${NUM}\\s+(?:e|a|ate)\\s+${NUM}\\b`);
+  const mChRange = q.match(rxChapasRange1) || q.match(rxChapasRange2);
+  if (mChRange) {
+    const n1 = parseNumeroPt(mChRange[1], mChRange[2]);
+    const n2 = parseNumeroPt(mChRange[3], mChRange[4]);
+    if (n1 !== null && n2 !== null) {
+      const lo = Math.min(n1, n2);
+      const hi = Math.max(n1, n2);
+      const lbl = `Qtd. Chapas: ${lo.toLocaleString('pt-BR')} a ${hi.toLocaleString('pt-BR')}`;
+      condicoes.push({ sql: 'v.qtd_chapas BETWEEN ? AND ?', params: [lo, hi], label: lbl });
+      labels.push(lbl);
+      chapasMatched = true;
+    }
+  }
+
+  if (!chapasMatched) {
+    const opsChapas = [
+      { rx: '(?:>=|maior(?:es)?\\s+ou\\s+igual\\s+a|pelo\\s+menos|a\\s+partir\\s+de|no\\s+minimo)', sqlOp: '>=', lblOp: '>=' },
+      { rx: '(?:<=|menor(?:es)?\\s+ou\\s+igual\\s+a|ate|no\\s+maximo)', sqlOp: '<=', lblOp: '<=' },
+      { rx: '(?:>|maior(?:es)?\\s+que|acima\\s+de|mais\\s+(?:de|que)|superior(?:es)?\\s+a)', sqlOp: '>', lblOp: '>' },
+      { rx: '(?:<|menor(?:es)?\\s+que|abaixo\\s+de|menos\\s+(?:de|que)|inferior(?:es)?\\s+a)', sqlOp: '<', lblOp: '<' },
+      { rx: '(?:=|igual\\s+a|exatamente)', sqlOp: '=', lblOp: '=' }
+    ];
+    for (const op of opsChapas) {
+      const m1 = q.match(new RegExp(`\\b(?:qtd\\.?|quantidade)\\s+(?:de\\s+)?chapas?\\s+${op.rx}\\s+${NUM}\\b`));
+      const m2 = q.match(new RegExp(`\\b${op.rx}\\s+${NUM}\\s+chapas?\\b`));
+      const mm = m1 || m2;
+      if (mm) {
+        const val = parseNumeroPt(mm[1], mm[2]);
+        if (val !== null) {
+          const colExpr = (op.sqlOp === '<' || op.sqlOp === '<=') && val > 0 ? 'COALESCE(v.qtd_chapas, 0)' : 'v.qtd_chapas';
+          const lbl = `Qtd. Chapas ${op.lblOp} ${val.toLocaleString('pt-BR')}`;
+          condicoes.push({ sql: `${colExpr} ${op.sqlOp} ?`, params: [val], label: lbl });
+          labels.push(lbl);
+          chapasMatched = true;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!chapasMatched) {
+    if (/\b(sem\s+(?:qtd\.?|quantidade)\s+(?:de\s+)?chapas?|0\s+chapas?|zero\s+chapas?|(?:qtd\.?|quantidade)\s+(?:de\s+)?chapas?\s+(?:zerad[ao]|vazi[ao]|nula|0))\b/.test(q)) {
+      condicoes.push({ sql: 'COALESCE(v.qtd_chapas, 0) = 0', params: [], label: 'Qtd. Chapas = 0' });
+      labels.push('Qtd. Chapas = 0');
+    } else if (/\bcom\s+(?:qtd\.?|quantidade)\s+(?:de\s+)?chapas?\b/.test(q)) {
+      condicoes.push({ sql: 'v.qtd_chapas IS NOT NULL AND v.qtd_chapas > 0', params: [], label: 'Qtd. Chapas > 0' });
+      labels.push('Com Qtd. Chapas > 0');
+    }
+  }
+
+  // ---------- 3. FILTRO DE ESTOQUE MÍNIMO (v.estoque_minimo) ----------
+  let minMatched = false;
+  const mMinRange = q.match(new RegExp(`(?<!\\bno\\s)\\b(?:estoque\\s+)?minimo\\s+(?:entre|de)\\s+${NUM}\\s+(?:e|a|ate)\\s+${NUM}\\b`));
+  if (mMinRange) {
+    const n1 = parseNumeroPt(mMinRange[1], mMinRange[2]);
+    const n2 = parseNumeroPt(mMinRange[3], mMinRange[4]);
+    if (n1 !== null && n2 !== null) {
+      const lo = Math.min(n1, n2);
+      const hi = Math.max(n1, n2);
+      const lbl = `Mínimo: ${lo.toLocaleString('pt-BR')} a ${hi.toLocaleString('pt-BR')}`;
+      condicoes.push({ sql: 'v.estoque_minimo BETWEEN ? AND ?', params: [lo, hi], label: lbl });
+      labels.push(lbl);
+      minMatched = true;
+    }
+  }
+
+  if (!minMatched) {
+    const opsMin = [
+      { rx: '(?:>=|maior\\s+ou\\s+igual\\s+a|a\\s+partir\\s+de)', sqlOp: '>=', lblOp: '>=' },
+      { rx: '(?:<=|menor\\s+ou\\s+igual\\s+a|ate)', sqlOp: '<=', lblOp: '<=' },
+      { rx: '(?:>|maior\\s+que|acima\\s+de|mais\\s+(?:de|que)|superior\\s+a)', sqlOp: '>', lblOp: '>' },
+      { rx: '(?:<|menor\\s+que|abaixo\\s+de|menos\\s+(?:de|que)|inferior\\s+a)', sqlOp: '<', lblOp: '<' },
+      { rx: '(?:=|igual\\s+a|de)', sqlOp: '=', lblOp: '=' }
+    ];
+    for (const op of opsMin) {
+      const mm = q.match(new RegExp(`(?<!\\bno\\s)\\b(?:estoque\\s+)?minimo\\s+${op.rx}\\s+${NUM}\\b`));
+      if (mm) {
+        const val = parseNumeroPt(mm[1], mm[2]);
+        if (val !== null) {
+          const lbl = `Mínimo ${op.lblOp} ${val.toLocaleString('pt-BR')}`;
+          condicoes.push({ sql: `v.estoque_minimo ${op.sqlOp} ?`, params: [val], label: lbl });
+          labels.push(lbl);
+          minMatched = true;
+          break;
+        }
+      }
+    }
+    if (!minMatched) {
+      const mm = q.match(new RegExp(`(?<!\\bno\\s)\\b(?:estoque\\s+)?minimo\\s+${NUM}\\b`));
+      if (mm) {
+        const val = parseNumeroPt(mm[1], mm[2]);
+        if (val !== null) {
+          const lbl = `Mínimo = ${val.toLocaleString('pt-BR')}`;
+          condicoes.push({ sql: 'v.estoque_minimo = ?', params: [val], label: lbl });
+          labels.push(lbl);
+        }
+      }
+    }
+  }
+
+  // ---------- 4. FILTRO DE SALDO (v.saldo_atual — pallets, rolos, baldes, kg, un., etc.) ----------
+  // Remove o trecho já lido de estoque mínimo para não capturar a unidade do mínimo como saldo
+  const qSaldo = q
+    .replace(
+      new RegExp(`(?<!\\bno\\s)\\b(?:estoque\\s+)?minimo\\s+(?:(?:entre|de|>=|<=|>|<|=|maior\\s+ou\\s+igual\\s+a|menor\\s+ou\\s+igual\\s+a|maior\\s+que|menor\\s+que|acima\\s+de|abaixo\\s+de|mais\\s+de|menos\\s+de|ate|igual\\s+a)\\s+)?${NUM}(?:\\s+(?:e|a|ate)\\s+${NUM})?(?:\\s+${UNID_SALDO})?\\b`, 'g'),
+      ' '
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  let saldoMatched = false;
+  const mSaldoRange =
+    qSaldo.match(new RegExp(`\\bsaldo(?:\\s+atual|\\s+em\\s+${UNID_SALDO})?\\s+(?:entre|de)\\s+${NUM}\\s+(?:e|a|ate)\\s+${NUM}\\b`)) ||
+    qSaldo.match(new RegExp(`\\b(?:entre|de)\\s+${NUM}\\s+(?:e|a|ate)\\s+${NUM}\\s+${UNID_SALDO}\\b`));
+
+  if (mSaldoRange) {
+    const n1 = parseNumeroPt(mSaldoRange[1], mSaldoRange[2]);
+    const n2 = parseNumeroPt(mSaldoRange[3], mSaldoRange[4]);
+    if (n1 !== null && n2 !== null) {
+      const lo = Math.min(n1, n2);
+      const hi = Math.max(n1, n2);
+      const lbl = `Saldo: ${lo.toLocaleString('pt-BR')} a ${hi.toLocaleString('pt-BR')}`;
+      condicoes.push({ sql: 'v.saldo_atual BETWEEN ? AND ?', params: [lo, hi], label: lbl });
+      labels.push(lbl);
+      saldoMatched = true;
+    }
+  }
+
+  if (!saldoMatched) {
+    const opsSaldo = [
+      { rx: '(?:>=|maior(?:es)?\\s+ou\\s+igual\\s+a|pelo\\s+menos|a\\s+partir\\s+de|no\\s+minimo)', sqlOp: '>=', lblOp: '>=' },
+      { rx: '(?:<=|menor(?:es)?\\s+ou\\s+igual\\s+a|ate|no\\s+maximo)', sqlOp: '<=', lblOp: '<=' },
+      { rx: '(?:>|maior(?:es)?\\s+que|acima\\s+de|mais\\s+(?:de|que)|superior(?:es)?\\s+a)', sqlOp: '>', lblOp: '>' },
+      { rx: '(?:<|menor(?:es)?\\s+que|abaixo\\s+de|menos\\s+(?:de|que)|inferior(?:es)?\\s+a)', sqlOp: '<', lblOp: '<' },
+      { rx: '(?:=|igual\\s+a|exatamente)', sqlOp: '=', lblOp: '=' }
+    ];
+    for (const op of opsSaldo) {
+      const m1 = qSaldo.match(new RegExp(`\\bsaldo(?:\\s+atual|\\s+em\\s+${UNID_SALDO})?\\s+${op.rx}\\s+${NUM}\\b`));
+      const m2 = qSaldo.match(new RegExp(`\\b${op.rx}\\s+${NUM}\\s+${UNID_SALDO}\\b`));
+      const mm = m1 || m2;
+      if (mm) {
+        const val = parseNumeroPt(mm[1], mm[2]);
+        if (val !== null) {
+          const lbl = `Saldo ${op.lblOp} ${val.toLocaleString('pt-BR')}`;
+          condicoes.push({ sql: `v.saldo_atual ${op.sqlOp} ?`, params: [val], label: lbl });
+          labels.push(lbl);
+          saldoMatched = true;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!saldoMatched) {
+    const mSaldoEq =
+      qSaldo.match(new RegExp(`\\bsaldo(?:\\s+atual|\\s+em\\s+${UNID_SALDO})?\\s+(?:de\\s+)?${NUM}\\b`)) ||
+      qSaldo.match(new RegExp(`\\bcom\\s+${NUM}\\s+${UNID_SALDO}\\b`));
+    if (mSaldoEq) {
+      const val = parseNumeroPt(mSaldoEq[1], mSaldoEq[2]);
+      if (val !== null) {
+        const lbl = `Saldo = ${val.toLocaleString('pt-BR')}`;
+        condicoes.push({ sql: 'v.saldo_atual = ?', params: [val], label: lbl });
+        labels.push(lbl);
+        saldoMatched = true;
+      }
+    } else if (/\b(com\s+saldo|saldo\s+positivo|disponive(?:l|is)\s+em\s+estoque)\b/.test(qSaldo)) {
+      condicoes.push({ sql: 'v.saldo_atual > 0', params: [], label: 'Saldo > 0' });
+      labels.push('Com saldo (> 0)');
+      saldoMatched = true;
+    }
+  }
+
+  return {
+    statusList,
+    condicoes,
+    labels,
+    temFiltro: statusList.length > 0 || condicoes.length > 0
+  };
+}
+
+function extrairOrdenacaoEstoque(qNorm = '') {
+  const q = String(qNorm || '').trim();
+
+  // Aceita "organizado por ...", "separado por ...", "separe o relatório de estoque por ...", "em ordem de ..."
+  let m = q.match(
+    /\b(separ(?:ad[oa]s?|ar|e|a)|agrup(?:ad[oa]s?|ar|e|a)|divid(?:id[oa]s?|ir|e|a)|organiz(?:ad[oa]s?|ar|e|a)|orden(?:ad[oa]s?|ar|e|a)|classific(?:ad[oa]s?|ar|e|a))(?:\s+(?:o|a|os|as|tudo|isso|relatorio|planilha|itens|chapas|insumos|estoque|de|do|da|dos|das|em|sem|com)){0,6}\s+(?:por|em\s+ordem\s+de|pelo|pela)\s+([^?.!]+)/
+  );
+
+  let verbo = '';
+  let trechoBruto = '';
+  if (m) {
+    verbo = m[1];
+    trechoBruto = m[2];
+  } else {
+    const mOrd = q.match(/\b(?:em|por)\s+ordem\s+(?:de\s+)?([^?.!]+)/);
+    if (mOrd) {
+      verbo = 'ordenado';
+      trechoBruto = mOrd[1];
+    }
+  }
+
+  if (!trechoBruto) {
+    return { temOrdenacao: false, agrupar: false, campoGrupo: null, criterios: [], direcao: null, label: '' };
+  }
+
+  // Corta o trecho se vier comando de remoção de coluna, formato ou outro filtro depois
+  const trecho = trechoBruto
+    .split(/\b(?:remov(?:er|endo|a)|tir(?:ar|ando|e)|exclu(?:ir|indo|a)|ocult(?:ar|ando|e)|sem\s+as?\s+colunas?|em\s+(?:excel|pdf|xlsx)|no\s+(?:excel|pdf)|com\s+status|com\s+saldo)\b/)[0]
+    .trim();
+
+  let direcaoExplicita = null;
+  if (/\b(decrescente|desc|maior\s+(?:para|pro|ao)\s+(?:o\s+)?menor|do\s+maior|maiores?\s+primeiro|z\s*-\s*a)\b/.test(q)) {
+    direcaoExplicita = 'DESC';
+  } else if (/\b(crescente|asc|menor\s+(?:para|pro|ao)\s+(?:o\s+)?maior|do\s+menor|menores?\s+primeiro|alfabetica|a\s*-\s*z)\b/.test(q)) {
+    direcaoExplicita = 'ASC';
+  }
+
+  const trechoLimpo = trecho
+    .replace(
+      /\b(em\s+ordem\s+)?(crescente|decrescente|asc|desc|alfabetica|do\s+maior\s+para\s+o\s+menor|do\s+menor\s+para\s+o\s+maior|maior\s+para\s+menor|menor\s+para\s+maior|maiores?\s+primeiro|menores?\s+primeiro|por\s+favor|pfv)\b/g,
+      ' '
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const partes = trechoLimpo
+    .split(/[,;/]+|\s+e\s+(?:depois\s+)?(?:por\s+)?|\s+depois\s+(?:por\s+)?|\s+seguido\s+de\s+/)
+    .map(p => p.trim())
+    .filter(Boolean);
+
+  const MAPA_CAMPOS = [
+    { key: 'chapas',     rx: /^(?:(?:qtd\.?|quantidade)\s+(?:de\s+)?)?chapas?$/, label: 'Qtd. Chapas', colunaRelatorio: 'QTD Chapas', agrupavel: false, dirPadrao: 'DESC' },
+    { key: 'material',   rx: /^(?:materi(?:al|ais)|qualidade|cor)$/,             label: 'Material',    colunaRelatorio: 'Material',   agrupavel: true,  dirPadrao: 'ASC' },
+    { key: 'fornecedor', rx: /^fornecedor(?:es)?$/,                              label: 'Fornecedor',  colunaRelatorio: 'Fornecedor', agrupavel: true,  dirPadrao: 'ASC' },
+    { key: 'saldo',      rx: /^(?:saldo(?:\s+atual|\s+em\s+pallets?)?|pallets?|paletes?|quantidades?|qtd\.?)$/, label: 'Saldo', colunaRelatorio: 'Saldo Atual', agrupavel: false, dirPadrao: 'DESC' },
+    { key: 'minimo',     rx: /^(?:estoque\s+)?minimos?$/,                        label: 'Mínimo',      colunaRelatorio: 'Mínimo',     agrupavel: false, dirPadrao: 'DESC' },
+    { key: 'status',     rx: /^(?:status|situacao|alertas?|estado)$/,            label: 'Status',      colunaRelatorio: 'Status',     agrupavel: true,  dirPadrao: 'ASC' },
+    { key: 'categoria',  rx: /^(?:categorias?|materia[\s-]+prima)$/,             label: 'Categoria',   colunaRelatorio: 'Categoria',  agrupavel: true,  dirPadrao: 'ASC' },
+    { key: 'medida',     rx: /^(?:medidas?|dimens(?:ao|oes))$/,                  label: 'Medida',      colunaRelatorio: 'Medida',     agrupavel: false, dirPadrao: 'ASC' },
+    { key: 'modelo',     rx: /^(?:modelos?|tamanhos?|nomes?|itens?|item)$/,      label: 'Modelo',      colunaRelatorio: 'Modelo',     agrupavel: false, dirPadrao: 'ASC' }
+  ];
+
+  const criterios = [];
+  const vistos = new Set();
+  for (const p of partes) {
+    const pLimpo = p.replace(/^(?:o|a|os|as|de|do|da|dos|das|por|pelo|pela)\s+/, '').trim();
+    for (const campo of MAPA_CAMPOS) {
+      if (campo.rx.test(pLimpo) && !vistos.has(campo.key)) {
+        vistos.add(campo.key);
+        criterios.push({
+          ...campo,
+          dir: direcaoExplicita || campo.dirPadrao
+        });
+        break;
+      }
+    }
+  }
+
+  if (!criterios.length) {
+    return { temOrdenacao: false, agrupar: false, campoGrupo: null, criterios: [], direcao: null, label: '' };
+  }
+
+  const primeiro = criterios[0];
+  const querSeparar = /^(separ|agrup|divid|organiz)/.test(verbo);
+  const agrupar = querSeparar && primeiro.agrupavel;
+
+  const dirTxt = direcaoExplicita
+    ? (direcaoExplicita === 'ASC' ? ' (crescente)' : ' (decrescente)')
+    : '';
+  const label = (agrupar ? 'Separado por ' : 'Ordenado por ') +
+    criterios.map(c => c.label).join(' > ') +
+    dirTxt;
+
+  return {
+    temOrdenacao: true,
+    agrupar,
+    campoGrupo: agrupar ? primeiro : null,
+    criterios,
+    direcao: direcaoExplicita,
+    label
+  };
+}
+
+function montarOrderByEstoque(ordenacao) {
+  const MAPA_SQL = {
+    material:   (dir) => `(v.material = 'NA') ASC, v.material ${dir}`,
+    fornecedor: (dir) => `v.fornecedor ${dir}`,
+    saldo:      (dir) => `v.saldo_atual ${dir}`,
+    minimo:     (dir) => `v.estoque_minimo ${dir}`,
+    chapas:     (dir) => `(v.qtd_chapas IS NULL) ASC, v.qtd_chapas ${dir}`,
+    status:     (dir) => `FIELD(v.estado_alerta, 'SEM_ESTOQUE', 'COMPRAR', 'OK') ${dir}`,
+    categoria:  (dir) => `v.categoria ${dir}`,
+    medida:     (dir) => `(v.medida IS NULL OR v.medida = '') ASC, v.medida ${dir}`,
+    modelo:     (dir) => `v.modelo ${dir}`
+  };
+
+  const clausulas = [];
+  if (ordenacao?.criterios?.length) {
+    for (const c of ordenacao.criterios) {
+      const fn = MAPA_SQL[c.key];
+      if (fn) clausulas.push(fn(c.dir === 'DESC' ? 'DESC' : 'ASC'));
+    }
+  }
+
+  clausulas.push(
+    "FIELD(v.estado_alerta, 'SEM_ESTOQUE', 'COMPRAR', 'OK')",
+    'v.categoria_id',
+    'v.material',
+    'v.medida'
+  );
+  return clausulas.join(', ');
+}
+
 function hojeBahiaPartes() {
   const iso = new Intl.DateTimeFormat('en-CA', {
     year: 'numeric',
@@ -1840,6 +2227,12 @@ function aplicarRemocaoColunas(q, relatorio, tabela) {
     return [];
   }
 
+  // Remove expressões de filtro ("sem estoque", "sem saldo", "sem chapas") para não confundir com remoção de colunas
+  const qCol = String(q || '').replace(
+    /\bsem[\s_-]+(?:estoque|saldo|(?:qtd\.?|quantidade\s+de\s+)?chapas?|previsao)\b/g,
+    ' '
+  );
+
   const trechos = [];
   const regexes = [
     /(?:remov(?:er|endo|a)|tir(?:ar|ando|e)|exclu(?:ir|indo|a)|ocult(?:ar|ando|e)|omit(?:ir|indo|a)|desconsider(?:ar|ando|e))\s+(?:as?\s+colunas?\s+)?([^?.!]+)/g,
@@ -1848,7 +2241,7 @@ function aplicarRemocaoColunas(q, relatorio, tabela) {
 
   for (const rx of regexes) {
     let m;
-    while ((m = rx.exec(q)) !== null) {
+    while ((m = rx.exec(qCol)) !== null) {
       trechos.push(m[1]);
     }
   }
@@ -2917,7 +3310,11 @@ async function executarConsultaUnicaChat({ perguntaOriginal, user, metaShared, c
       ctxRecente?.pergunta &&
       semNovoAssunto &&
       !querEstoqueGeral &&
-      (Boolean(formatoSolicitado) || /\b(remov(?:er|a)|tir(?:ar|e)|exclu(?:ir|a)|ocult(?:ar|e)|sem\s+as?\s+colunas?)\b/.test(q))
+      (
+        Boolean(formatoSolicitado) ||
+        extrairOrdenacaoEstoque(q).temOrdenacao ||
+        /\b(remov(?:er|a)|tir(?:ar|e)|exclu(?:ir|a)|ocult(?:ar|e)|sem\s+as?\s+colunas?)\b/.test(q)
+      )
     ) {
       expandiuContextoExportacao = true;
       perguntaBaseBusca = `${ctxRecente.pergunta} ${perguntaOriginal}`.trim();
@@ -2956,9 +3353,21 @@ async function executarConsultaUnicaChat({ perguntaOriginal, user, metaShared, c
 
     const nomeUser = primeiroNome(req.user);
     const chamarNome = nomeUser && Math.random() < 0.45 ? `, ${nomeUser}` : '';
-    const mencionaEstoque = /\b(estoque|saldo|pallet|pallets|palete|paletes)\b/.test(q);
+    const filtrosEstoque = extrairFiltrosEstoque(q);
+    const ordenacaoEstoque = extrairOrdenacaoEstoque(q);
+    const ordenacaoEhDeEstoque =
+      ordenacaoEstoque.temOrdenacao &&
+      (
+        /\b(estoque|saldo|pallet|pallets|palete|paletes|relatorio|planilha|excel|pdf|chapas?|insumos?|material|minimo|status|quantidade)\b/.test(q) ||
+        Boolean(categoriaMatch) ||
+        filtrosEstoque.temFiltro
+      );
+    const mencionaSemEstoque = filtrosEstoque.statusList.includes('SEM_ESTOQUE');
+    const mencionaEstoque =
+      /\b(estoque|saldo|pallet|pallets|palete|paletes)\b/.test(q) ||
+      filtrosEstoque.temFiltro ||
+      ordenacaoEhDeEstoque;
     const mencionaPedido = /\b(pedido|pedidos|chegando|transito|aberto|abertos|entrega|entregas|comprei|atrasad[oa]s?|em\s+atraso)\b/.test(q);
-    const mencionaSemEstoque = /\b(sem estoque|zerado|zerados|faltando|acabou)\b/.test(q);
     const modExato = modeloMatch && bateValorChapa(q, [modeloMatch]) ? modeloMatch : null;
 
     const qLimpaSaudacao = q.replace(/[!?.,;:]+/g, ' ').replace(/\s+/g, ' ').trim();
@@ -3149,10 +3558,12 @@ async function executarConsultaUnicaChat({ perguntaOriginal, user, metaShared, c
       intencao = 'PADROES';
     } else if (mencionaPedido) {
       intencao = 'CONSULTA_PEDIDOS';
-    } else if (mencionaSemEstoque) {
+    } else if (filtrosEstoque.statusList.length === 1 && filtrosEstoque.statusList[0] === 'SEM_ESTOQUE' && !filtrosEstoque.condicoes.length) {
       intencao = 'SEM_ESTOQUE';
-    } else if (/\b(comprar|abaixo do minimo|repor|reposicao|alerta|alertas)\b/.test(q)) {
+    } else if (filtrosEstoque.statusList.length && !filtrosEstoque.statusList.includes('OK') && !filtrosEstoque.condicoes.length) {
       intencao = 'COMPRAR';
+    } else if (filtrosEstoque.temFiltro || ordenacaoEhDeEstoque) {
+      intencao = 'CONSULTA_ESTOQUE';
     } else if (
       /\bfornecedor(es)?\b/.test(q) &&
       !fornecedorMatch &&
@@ -4478,8 +4889,23 @@ async function executarConsultaUnicaChat({ perguntaOriginal, user, metaShared, c
       const where = [];
       const params = [];
 
-      if (intencao === 'SEM_ESTOQUE') where.push("v.estado_alerta = 'SEM_ESTOQUE'");
-      if (intencao === 'COMPRAR') where.push("v.estado_alerta IN ('SEM_ESTOQUE', 'COMPRAR')");
+      if (filtrosEstoque.statusList.length === 1) {
+        where.push('v.estado_alerta = ?');
+        params.push(filtrosEstoque.statusList[0]);
+      } else if (filtrosEstoque.statusList.length > 1) {
+        where.push(`v.estado_alerta IN (${filtrosEstoque.statusList.map(() => '?').join(',')})`);
+        params.push(...filtrosEstoque.statusList);
+      } else if (intencao === 'SEM_ESTOQUE') {
+        where.push("v.estado_alerta = 'SEM_ESTOQUE'");
+      } else if (intencao === 'COMPRAR') {
+        where.push("v.estado_alerta IN ('SEM_ESTOQUE', 'COMPRAR')");
+      }
+
+      for (const cond of filtrosEstoque.condicoes) {
+        where.push(cond.sql);
+        if (cond.params?.length) params.push(...cond.params);
+      }
+
       if (fornecedorMatch) { where.push('v.fornecedor_id = ?'); params.push(fornecedorMatch.id); }
       if (materialMatch) { where.push('v.material = ?'); params.push(materialMatch); }
       if (medidaMatch) {
@@ -4492,7 +4918,7 @@ async function executarConsultaUnicaChat({ perguntaOriginal, user, metaShared, c
         params.push(categoriaMatch.id);
       }
 
-      if (!where.length && !querEstoqueGeral) {
+      if (!where.length && !querEstoqueGeral && !ordenacaoEstoque.temOrdenacao) {
         const entLab = await consultarEntidadeTreinada(perguntaOriginal, q, req.user?.id);
         if (entLab) {
           intencao = `ENTIDADE_${entLab.entidade.classe}`;
@@ -4527,12 +4953,13 @@ async function executarConsultaUnicaChat({ perguntaOriginal, user, metaShared, c
         }
         }
       } else {
+        const orderBySql = montarOrderByEstoque(ordenacaoEstoque);
         const [rows] = await stocklyPool.query(`
           SELECT v.*, ap.chapas_por_pallet_medio, ap.consumo_diario_medio, ap.lote_padrao_compra
           FROM vw_estoque_alertas v
           LEFT JOIN assistente_padroes ap ON ap.insumo_id = v.insumo_id
           ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
-          ORDER BY FIELD(v.estado_alerta, 'SEM_ESTOQUE', 'COMPRAR', 'OK'), v.categoria_id, v.material, v.medida
+          ORDER BY ${orderBySql}
           LIMIT 500
         `, params);
 
@@ -4567,12 +4994,13 @@ async function executarConsultaUnicaChat({ perguntaOriginal, user, metaShared, c
           );
 
           const filtrosTxt = [
-            intencao === 'SEM_ESTOQUE' ? 'Sem Estoque' : (intencao === 'COMPRAR' ? 'Alertas de Reposição' : null),
+            ...filtrosEstoque.labels,
             fornecedorMatch?.nome,
             categoriaMatch?.nome,
             medidaMatch?.direta,
             modeloMatch,
-            materialMatch
+            materialMatch,
+            ordenacaoEstoque.temOrdenacao ? ordenacaoEstoque.label : null
           ].filter(Boolean).join(' • ');
 
           if (intencao === 'SEM_ESTOQUE') {
@@ -4610,11 +5038,12 @@ async function executarConsultaUnicaChat({ perguntaOriginal, user, metaShared, c
 
           tabela = temChapasNaTabela
             ? {
-              colunas: ['Item / Medida', 'Fornecedor', 'Saldo', 'Chapas', 'Status'],
+              colunas: ['Item / Medida', 'Fornecedor', 'Saldo', 'Mínimo', 'Chapas', 'Status'],
               linhas: rows.slice(0, 20).map(r => [
                 `${r.medida ? r.medida + ' ' : ''}${r.modelo}${r.material !== 'NA' ? ' (' + r.material + ')' : ''}`.trim(),
                 r.fornecedor,
                 `${fmtQtd(r.saldo_atual, r.unidade_estoque)} ${r.unidade_estoque}`,
+                `${fmtQtd(r.estoque_minimo, r.unidade_estoque)} ${r.unidade_estoque}`,
                 r.categoria_slug === 'chapas' && r.qtd_chapas !== null && r.qtd_chapas !== undefined
                   ? Number(r.qtd_chapas).toLocaleString('pt-BR')
                   : '-',
@@ -4622,11 +5051,12 @@ async function executarConsultaUnicaChat({ perguntaOriginal, user, metaShared, c
               ])
             }
             : {
-              colunas: ['Item / Medida', 'Fornecedor', 'Saldo', 'Status'],
+              colunas: ['Item / Medida', 'Fornecedor', 'Saldo', 'Mínimo', 'Status'],
               linhas: rows.slice(0, 20).map(r => [
                 `${r.medida ? r.medida + ' ' : ''}${r.modelo}${r.material !== 'NA' ? ' (' + r.material + ')' : ''}`.trim(),
                 r.fornecedor,
                 `${fmtQtd(r.saldo_atual, r.unidade_estoque)} ${r.unidade_estoque}`,
+                `${fmtQtd(r.estoque_minimo, r.unidade_estoque)} ${r.unidade_estoque}`,
                 statusFmt(r.estado_alerta)
               ])
             };
@@ -4635,6 +5065,7 @@ async function executarConsultaUnicaChat({ perguntaOriginal, user, metaShared, c
             titulo: filtrosTxt ? `Relatório de Estoque - ${filtrosTxt}` : 'Relatório Geral de Estoque',
             subtitulo: `Consulta: "${perguntaOriginal}"`,
             resumo: limparMarkdown(resposta),
+            agrupar_por: ordenacaoEstoque.agrupar ? ordenacaoEstoque.campoGrupo.colunaRelatorio : null,
             colunas: ['Categoria', 'Material', 'Medida', 'Modelo', 'Fornecedor', 'Saldo Atual', 'QTD Chapas', 'Mínimo', 'Sug. Compra', 'Status'],
             linhas: rows.map(r => [
               r.categoria,
@@ -4854,7 +5285,7 @@ router.post('/chat', async (req, res) => {
 // ==================== 6. GERADOR DE RELATÓRIOS (EXCEL E PDF) ====================
 router.post('/relatorio', async (req, res) => {
   try {
-    const { formato, titulo, subtitulo, resumo, colunas, linhas } = req.body;
+    const { formato, titulo, subtitulo, resumo, colunas, linhas, agrupar_por = null } = req.body;
     if (!['excel', 'pdf'].includes(formato) || !Array.isArray(colunas) || !Array.isArray(linhas) || !linhas.length) {
       return res.status(400).json({ error: 'Dados insuficientes para gerar o relatório.' });
     }
@@ -4865,102 +5296,161 @@ router.post('/relatorio', async (req, res) => {
     const tituloLimpo = titulo || 'Relatório Stockly';
     const geradoPor = req.user?.nome || 'Usuário Stockly';
 
+    // Agrupamento opcional (ex.: Material, Fornecedor, Status, Categoria)
+    const idxGrupo = agrupar_por
+      ? colunas.findIndex(c => normalizar(c) === normalizar(agrupar_por))
+      : -1;
+
+    const grupos = [];
+    if (idxGrupo >= 0) {
+      const mapaGrupos = new Map();
+      for (const linha of linhas) {
+        const val = String(linha[idxGrupo] ?? '').trim();
+        const nomeGrupo = !val || val === '-' ? 'Outros' : val;
+        if (!mapaGrupos.has(nomeGrupo)) {
+          const g = { nome: nomeGrupo, linhas: [] };
+          mapaGrupos.set(nomeGrupo, g);
+          grupos.push(g);
+        }
+        mapaGrupos.get(nomeGrupo).linhas.push(linha);
+      }
+    }
+    const temGruposSeparados = grupos.length >= 2;
+
     // ---------- EXCEL (.xlsx) ----------
     if (formato === 'excel') {
       const wb = new ExcelJS.Workbook();
       wb.creator = 'Stockly';
       wb.created = agora;
 
-      const ws = wb.addWorksheet('Relatório', {
-        views: [{ state: 'frozen', ySplit: 5 }]
-      });
+      const preencherAbaExcel = (nomeAba, tituloAba, resumoAba, linhasAba) => {
+        const ws = wb.addWorksheet(nomeAba, {
+          views: [{ state: 'frozen', ySplit: 5 }]
+        });
 
-      const totalCols = colunas.length;
+        const totalCols = colunas.length;
 
-      ws.mergeCells(1, 1, 1, totalCols);
-      const cTitle = ws.getCell(1, 1);
-      cTitle.value = `STOCKLY  |  ${tituloLimpo.toUpperCase()}`;
-      cTitle.font = { name: 'Calibri', size: 14, bold: true, color: { argb: 'FFFFFFFF' } };
-      cTitle.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0B2545' } };
-      cTitle.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
-      ws.getRow(1).height = 30;
+        ws.mergeCells(1, 1, 1, totalCols);
+        const cTitle = ws.getCell(1, 1);
+        cTitle.value = `STOCKLY  |  ${tituloAba.toUpperCase()}`;
+        cTitle.font = { name: 'Calibri', size: 14, bold: true, color: { argb: 'FFFFFFFF' } };
+        cTitle.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0B2545' } };
+        cTitle.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+        ws.getRow(1).height = 30;
 
-      ws.mergeCells(2, 1, 2, totalCols);
-      const cMeta = ws.getCell(2, 1);
-      cMeta.value = `${subtitulo ? subtitulo + '  •  ' : ''}Gerado em ${dataFmt} por ${geradoPor}`;
-      cMeta.font = { name: 'Calibri', size: 10, italic: true, color: { argb: 'FF475569' } };
-      cMeta.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
-      cMeta.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
-      ws.getRow(2).height = 20;
+        ws.mergeCells(2, 1, 2, totalCols);
+        const cMeta = ws.getCell(2, 1);
+        cMeta.value = `${subtitulo ? subtitulo + '  •  ' : ''}Gerado em ${dataFmt} por ${geradoPor}`;
+        cMeta.font = { name: 'Calibri', size: 10, italic: true, color: { argb: 'FF475569' } };
+        cMeta.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+        cMeta.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+        ws.getRow(2).height = 20;
 
-      ws.mergeCells(3, 1, 3, totalCols);
-      const cRes = ws.getCell(3, 1);
-      cRes.value = limparMarkdown(resumo || `Total de registros: ${linhas.length}`);
-      cRes.font = { name: 'Calibri', size: 10, color: { argb: 'FF0B2545' } };
-      cRes.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFECFDF5' } };
-      cRes.alignment = { vertical: 'middle', horizontal: 'left', indent: 1, wrapText: true };
-      ws.getRow(3).height = 24;
+        ws.mergeCells(3, 1, 3, totalCols);
+        const cRes = ws.getCell(3, 1);
+        cRes.value = limparMarkdown(resumoAba || `Total de registros: ${linhasAba.length}`);
+        cRes.font = { name: 'Calibri', size: 10, color: { argb: 'FF0B2545' } };
+        cRes.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFECFDF5' } };
+        cRes.alignment = { vertical: 'middle', horizontal: 'left', indent: 1, wrapText: true };
+        ws.getRow(3).height = 24;
 
-      ws.getRow(4).height = 8;
+        ws.getRow(4).height = 8;
 
-      const headerRow = ws.getRow(5);
-      colunas.forEach((col, idx) => {
-        const cell = headerRow.getCell(idx + 1);
-        cell.value = col;
-        cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
-        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF10B981' } };
-        cell.alignment = { vertical: 'middle', horizontal: 'left' };
-        cell.border = {
-          bottom: { style: 'thin', color: { argb: 'FF059669' } }
-        };
-      });
-      headerRow.height = 24;
-
-      linhas.forEach((linha, rIdx) => {
-        const row = ws.getRow(6 + rIdx);
-        const isZebra = rIdx % 2 === 1;
-
-        linha.forEach((val, cIdx) => {
-          const cell = row.getCell(cIdx + 1);
-          const texto = val === null || val === undefined ? '-' : String(val);
-          cell.value = texto;
-          cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF0B2545' } };
+        const headerRow = ws.getRow(5);
+        colunas.forEach((col, idx) => {
+          const cell = headerRow.getCell(idx + 1);
+          cell.value = col;
+          cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF10B981' } };
           cell.alignment = { vertical: 'middle', horizontal: 'left' };
           cell.border = {
-            bottom: { style: 'thin', color: { argb: 'FFE2E8F0' } },
-            right: { style: 'hair', color: { argb: 'FFE2E8F0' } }
+            bottom: { style: 'thin', color: { argb: 'FF059669' } }
           };
-
-          if (isZebra) {
-            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } };
-          }
-
-          if (texto === 'Sem Estoque') {
-            cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FFB91C1C' } };
-            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF2F2' } };
-          } else if (texto === 'Comprar') {
-            cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FFB45309' } };
-            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFFBEB' } };
-          } else if (texto === 'OK' || texto === 'ENTREGUE') {
-            cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF047857' } };
-            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFECFDF5' } };
-          }
         });
-        row.height = 20;
-      });
+        headerRow.height = 24;
 
-      ws.columns.forEach((column, idx) => {
-        const maxLen = Math.max(
-          String(colunas[idx] || '').length,
-          ...linhas.map(l => String(l[idx] ?? '').length)
-        );
-        column.width = Math.min(42, Math.max(12, maxLen + 4));
-      });
+        linhasAba.forEach((linha, rIdx) => {
+          const row = ws.getRow(6 + rIdx);
+          const isZebra = rIdx % 2 === 1;
 
-      ws.autoFilter = {
-        from: { row: 5, column: 1 },
-        to: { row: 5 + linhas.length, column: totalCols }
+          linha.forEach((val, cIdx) => {
+            const cell = row.getCell(cIdx + 1);
+            const texto = val === null || val === undefined ? '-' : String(val);
+            cell.value = texto;
+            cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF0B2545' } };
+            cell.alignment = { vertical: 'middle', horizontal: 'left' };
+            cell.border = {
+              bottom: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+              right: { style: 'hair', color: { argb: 'FFE2E8F0' } }
+            };
+
+            if (isZebra) {
+              cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } };
+            }
+
+            if (texto === 'Sem Estoque') {
+              cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FFB91C1C' } };
+              cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF2F2' } };
+            } else if (texto === 'Comprar') {
+              cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FFB45309' } };
+              cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFFBEB' } };
+            } else if (texto === 'OK' || texto === 'ENTREGUE') {
+              cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF047857' } };
+              cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFECFDF5' } };
+            }
+          });
+          row.height = 20;
+        });
+
+        ws.columns.forEach((column, idx) => {
+          const maxLen = Math.max(
+            String(colunas[idx] || '').length,
+            ...linhasAba.map(l => String(l[idx] ?? '').length)
+          );
+          column.width = Math.min(42, Math.max(12, maxLen + 4));
+        });
+
+        ws.autoFilter = {
+          from: { row: 5, column: 1 },
+          to: { row: 5 + linhasAba.length, column: totalCols }
+        };
       };
+
+      // Aba principal com todos os registros na ordem solicitada
+      preencherAbaExcel(
+        temGruposSeparados ? 'Geral' : 'Relatório',
+        tituloLimpo,
+        resumo || `Total de registros: ${linhas.length}`,
+        linhas
+      );
+
+      // Quando separado por Material, Fornecedor, Status ou Categoria, gera também 1 aba por grupo
+      if (temGruposSeparados) {
+        const nomesUsados = new Set(['geral', 'relatorio']);
+        const nomeAbaSeguro = (raw) => {
+          let base = String(raw || 'Outros')
+            .replace(/[:\\/?*[\]]/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim() || 'Outros';
+          base = base.slice(0, 28);
+          let cand = base;
+          let seq = 2;
+          while (nomesUsados.has(normalizar(cand))) {
+            cand = `${base.slice(0, 25)} ${seq++}`;
+          }
+          nomesUsados.add(normalizar(cand));
+          return cand;
+        };
+
+        for (const g of grupos) {
+          preencherAbaExcel(
+            nomeAbaSeguro(g.nome),
+            `${tituloLimpo} — ${agrupar_por}: ${g.nome}`,
+            `${agrupar_por}: ${g.nome}  •  ${g.linhas.length} registro(s)`,
+            g.linhas
+          );
+        }
+      }
 
       res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
       res.setHeader('Content-Disposition', `attachment; filename="stockly-relatorio-${stamp}.xlsx"`);
@@ -5028,43 +5518,68 @@ router.post('/relatorio', async (req, res) => {
       y += 22;
     };
 
-    desenharHeaderTabela();
+    const desenharLinhasPdf = (listaLinhas) => {
+      listaLinhas.forEach((linha, rIdx) => {
+        doc.font('Helvetica').fontSize(8);
+        const heights = linha.map((val, i) =>
+          doc.heightOfString(limparParaPdf(val ?? '-'), { width: Math.max(20, colWidths[i] - 10) })
+        );
+        const rowH = Math.max(19, Math.max(...heights) + 9);
 
-    linhas.forEach((linha, rIdx) => {
-      doc.font('Helvetica').fontSize(8);
-      const heights = linha.map((val, i) =>
-        doc.heightOfString(limparParaPdf(val ?? '-'), { width: Math.max(20, colWidths[i] - 10) })
-      );
-      const rowH = Math.max(19, Math.max(...heights) + 9);
+        if (y + rowH > bottomLimit) {
+          doc.addPage();
+          y = 36;
+          desenharHeaderTabela();
+        }
 
-      if (y + rowH > bottomLimit) {
-        doc.addPage();
-        y = 36;
-        desenharHeaderTabela();
-      }
+        if (rIdx % 2 === 1) {
+          doc.rect(margin, y, usableW, rowH).fill('#F8FAFC');
+        }
 
-      if (rIdx % 2 === 1) {
-        doc.rect(margin, y, usableW, rowH).fill('#F8FAFC');
-      }
+        let x = margin;
+        linha.forEach((val, i) => {
+          const txt = limparParaPdf(val ?? '-');
+          let cor = '#0B2545';
+          let bold = false;
+          if (txt === 'Sem Estoque') { cor = '#B91C1C'; bold = true; }
+          else if (txt === 'Comprar') { cor = '#B45309'; bold = true; }
+          else if (txt === 'OK' || txt === 'ENTREGUE') { cor = '#047857'; bold = true; }
 
-      let x = margin;
-      linha.forEach((val, i) => {
-        const txt = limparParaPdf(val ?? '-');
-        let cor = '#0B2545';
-        let bold = false;
-        if (txt === 'Sem Estoque') { cor = '#B91C1C'; bold = true; }
-        else if (txt === 'Comprar') { cor = '#B45309'; bold = true; }
-        else if (txt === 'OK' || txt === 'ENTREGUE') { cor = '#047857'; bold = true; }
+          doc.font(bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(8).fillColor(cor)
+            .text(txt, x + 5, y + 5, { width: Math.max(20, colWidths[i] - 10) });
+          x += colWidths[i];
+        });
 
-        doc.font(bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(8).fillColor(cor)
-          .text(txt, x + 5, y + 5, { width: Math.max(20, colWidths[i] - 10) });
-        x += colWidths[i];
+        doc.moveTo(margin, y + rowH).lineTo(margin + usableW, y + rowH)
+          .lineWidth(0.5).strokeColor('#E2E8F0').stroke();
+        y += rowH;
       });
+    };
 
-      doc.moveTo(margin, y + rowH).lineTo(margin + usableW, y + rowH)
-        .lineWidth(0.5).strokeColor('#E2E8F0').stroke();
-      y += rowH;
-    });
+    if (temGruposSeparados) {
+      for (const g of grupos) {
+        if (y + 62 > bottomLimit) {
+          doc.addPage();
+          y = 36;
+        }
+        doc.rect(margin, y, usableW, 20).fill('#E2E8F0');
+        doc.rect(margin, y, 4, 20).fill('#10B981');
+        doc.fillColor('#0B2545').font('Helvetica-Bold').fontSize(8.5)
+          .text(
+            limparParaPdf(`${String(agrupar_por).toUpperCase()}: ${g.nome}  (${g.linhas.length} ${g.linhas.length === 1 ? 'registro' : 'registros'})`),
+            margin + 10,
+            y + 6,
+            { width: usableW - 16 }
+          );
+        y += 22;
+        desenharHeaderTabela();
+        desenharLinhasPdf(g.linhas);
+        y += 10;
+      }
+    } else {
+      desenharHeaderTabela();
+      desenharLinhasPdf(linhas);
+    }
 
     const range = doc.bufferedPageRange();
     for (let i = range.start; i < range.start + range.count; i++) {
