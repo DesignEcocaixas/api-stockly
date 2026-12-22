@@ -551,12 +551,12 @@ function extrairOrdenacaoEstoque(qNorm = '') {
 
   const primeiro = criterios[0];
   const querSeparar = /^(separ|agrup|divid|organiz)/.test(verbo);
-  const agrupar = querSeparar && primeiro.agrupavel;
+  const agrupar = Boolean(primeiro.agrupavel);
 
   const dirTxt = direcaoExplicita
     ? (direcaoExplicita === 'ASC' ? ' (crescente)' : ' (decrescente)')
     : '';
-  const label = (agrupar ? 'Separado por ' : 'Ordenado por ') +
+  const label = (querSeparar && agrupar ? 'Separado por ' : 'Ordenado por ') +
     criterios.map(c => c.label).join(' > ') +
     dirTxt;
 
@@ -5050,10 +5050,35 @@ async function executarConsultaUnicaChat({ perguntaOriginal, user, metaShared, c
           const statusFmt = (st) => st === 'SEM_ESTOQUE' ? 'Sem Estoque' : (st === 'COMPRAR' ? 'Comprar' : 'OK');
           const temChapasNaTabela = rows.some(r => r.categoria_slug === 'chapas');
 
+          const campoGrupoKey = ordenacaoEstoque.agrupar ? ordenacaoEstoque.campoGrupo.key : null;
+          const valorGrupoRow = (r) => {
+            if (campoGrupoKey === 'material') return r.material === 'NA' ? 'Outros' : (r.material || 'Outros');
+            if (campoGrupoKey === 'fornecedor') return r.fornecedor || 'Outros';
+            if (campoGrupoKey === 'status') return statusFmt(r.estado_alerta);
+            if (campoGrupoKey === 'categoria') return r.categoria || 'Outros';
+            return null;
+          };
+
+          const montarLinhasPrevia = (lista, mapRow, numCols) => {
+            const out = [];
+            let grupoAnt = null;
+            for (const r of lista) {
+              if (campoGrupoKey) {
+                const gAtual = valorGrupoRow(r);
+                if (grupoAnt !== null && gAtual !== grupoAnt) {
+                  out.push(Array(numCols).fill(''));
+                }
+                grupoAnt = gAtual;
+              }
+              out.push(mapRow(r));
+            }
+            return out;
+          };
+
           tabela = temChapasNaTabela
             ? {
               colunas: ['Item / Medida', 'Fornecedor', 'Saldo', 'Mínimo', 'Chapas', 'Status'],
-              linhas: rows.slice(0, 20).map(r => [
+              linhas: montarLinhasPrevia(rows.slice(0, 20), r => [
                 `${r.medida ? r.medida + ' ' : ''}${r.modelo}${r.material !== 'NA' ? ' (' + r.material + ')' : ''}`.trim(),
                 r.fornecedor,
                 `${fmtQtd(r.saldo_atual, r.unidade_estoque)} ${r.unidade_estoque}`,
@@ -5062,17 +5087,17 @@ async function executarConsultaUnicaChat({ perguntaOriginal, user, metaShared, c
                   ? Number(r.qtd_chapas).toLocaleString('pt-BR')
                   : '-',
                 statusFmt(r.estado_alerta)
-              ])
+              ], 6)
             }
             : {
               colunas: ['Item / Medida', 'Fornecedor', 'Saldo', 'Mínimo', 'Status'],
-              linhas: rows.slice(0, 20).map(r => [
+              linhas: montarLinhasPrevia(rows.slice(0, 20), r => [
                 `${r.medida ? r.medida + ' ' : ''}${r.modelo}${r.material !== 'NA' ? ' (' + r.material + ')' : ''}`.trim(),
                 r.fornecedor,
                 `${fmtQtd(r.saldo_atual, r.unidade_estoque)} ${r.unidade_estoque}`,
                 `${fmtQtd(r.estoque_minimo, r.unidade_estoque)} ${r.unidade_estoque}`,
                 statusFmt(r.estado_alerta)
-              ])
+              ], 5)
             };
 
           relatorio = {
@@ -5337,7 +5362,7 @@ router.post('/relatorio', async (req, res) => {
       wb.creator = 'Stockly';
       wb.created = agora;
 
-      const preencherAbaExcel = (nomeAba, tituloAba, resumoAba, linhasAba) => {
+      const preencherAbaExcel = (nomeAba, tituloAba, resumoAba, linhasAba, gruposAba = null) => {
         const ws = wb.addWorksheet(nomeAba, {
           views: [{ state: 'frozen', ySplit: 5 }]
         });
@@ -5383,10 +5408,7 @@ router.post('/relatorio', async (req, res) => {
         });
         headerRow.height = 24;
 
-        linhasAba.forEach((linha, rIdx) => {
-          const row = ws.getRow(6 + rIdx);
-          const isZebra = rIdx % 2 === 1;
-
+        const escreverLinhaDados = (row, linha, isZebra) => {
           linha.forEach((val, cIdx) => {
             const cell = row.getCell(cIdx + 1);
             const texto = val === null || val === undefined ? '-' : String(val);
@@ -5414,7 +5436,31 @@ router.post('/relatorio', async (req, res) => {
             }
           });
           row.height = 20;
-        });
+        };
+
+        let rowNum = 6;
+        if (Array.isArray(gruposAba) && gruposAba.length >= 2) {
+          gruposAba.forEach((g, gIdx) => {
+            if (gIdx > 0) {
+              // Linha em branco limpa para separar visualmente os grupos
+              const sepRow = ws.getRow(rowNum++);
+              sepRow.height = 16;
+              for (let c = 1; c <= totalCols; c++) {
+                const cell = sepRow.getCell(c);
+                cell.value = null;
+                cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFFFFF' } };
+                cell.border = {};
+              }
+            }
+            g.linhas.forEach((linha, rIdx) => {
+              escreverLinhaDados(ws.getRow(rowNum++), linha, rIdx % 2 === 1);
+            });
+          });
+        } else {
+          linhasAba.forEach((linha, rIdx) => {
+            escreverLinhaDados(ws.getRow(rowNum++), linha, rIdx % 2 === 1);
+          });
+        }
 
         ws.columns.forEach((column, idx) => {
           const maxLen = Math.max(
@@ -5426,16 +5472,17 @@ router.post('/relatorio', async (req, res) => {
 
         ws.autoFilter = {
           from: { row: 5, column: 1 },
-          to: { row: 5 + linhasAba.length, column: totalCols }
+          to: { row: Math.max(5, rowNum - 1), column: totalCols }
         };
       };
 
-      // Aba principal com todos os registros na ordem solicitada
+      // Aba principal com linha em branco separando os grupos quando organizado por Material/Fornecedor/Status/Categoria
       preencherAbaExcel(
         temGruposSeparados ? 'Geral' : 'Relatório',
         tituloLimpo,
         resumo || `Total de registros: ${linhas.length}`,
-        linhas
+        linhas,
+        temGruposSeparados ? grupos : null
       );
 
       // Quando separado por Material, Fornecedor, Status ou Categoria, gera também 1 aba por grupo
@@ -5588,7 +5635,7 @@ router.post('/relatorio', async (req, res) => {
         y += 22;
         desenharHeaderTabela();
         desenharLinhasPdf(g.linhas);
-        y += 10;
+        y += 18;
       }
     } else {
       desenharHeaderTabela();
