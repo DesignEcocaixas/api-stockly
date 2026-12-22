@@ -51,7 +51,32 @@ router.get('/meta', async (req, res) => {
       WHERE i.ativo = 1
       ORDER BY i.categoria_id, FIELD(i.material, 'PARDO', 'BRANCO', 'NA'), i.modelo, i.medida
     `);
-    res.json({ categorias, fornecedores, insumos });
+    const [saldosMeta] = await stocklyPool.query(`
+      SELECT es.id AS estoque_id, es.insumo_id, es.fornecedor_id,
+             es.saldo_atual, es.estoque_minimo, f.nome AS fornecedor
+      FROM estoque_saldos es
+      LEFT JOIN fornecedores f ON f.id = es.fornecedor_id
+      ORDER BY es.id ASC
+    `);
+
+    const saldosPorInsumo = new Map();
+    for (const s of saldosMeta) {
+      if (!saldosPorInsumo.has(s.insumo_id)) saldosPorInsumo.set(s.insumo_id, []);
+      saldosPorInsumo.get(s.insumo_id).push({
+        estoque_id: s.estoque_id,
+        fornecedor_id: s.fornecedor_id,
+        fornecedor: s.fornecedor || null,
+        saldo_atual: Number(s.saldo_atual || 0),
+        estoque_minimo: Number(s.estoque_minimo || 0)
+      });
+    }
+
+    const insumosComVinculos = insumos.map(i => ({
+      ...i,
+      vinculos_estoque: saldosPorInsumo.get(i.id) || []
+    }));
+
+    res.json({ categorias, fornecedores, insumos: insumosComVinculos });
   } catch (err) {
     console.error('Erro meta cadastros:', err);
     res.status(500).json({ error: 'Erro ao carregar cadastros base.' });
@@ -192,16 +217,6 @@ router.put('/insumos/:id', async (req, res) => {
     return res.status(400).json({ error: 'Informe categoria e modelo.' });
   }
 
-  const temCampoFornecedor = Object.prototype.hasOwnProperty.call(req.body, 'fornecedor_id');
-  const fornRaw = req.body.fornecedor_id;
-  const fornecedorId = fornRaw !== '' && fornRaw !== null && fornRaw !== undefined
-    ? Number(fornRaw)
-    : null;
-
-  if (temCampoFornecedor && fornecedorId !== null && (!Number.isInteger(fornecedorId) || fornecedorId <= 0)) {
-    return res.status(400).json({ error: 'Fornecedor inválido.' });
-  }
-
   const conn = await stocklyPool.getConnection();
   try {
     await conn.beginTransaction();
@@ -220,43 +235,104 @@ router.put('/insumos/:id', async (req, res) => {
       ]
     );
 
-    let message = 'Insumo atualizado.';
+    if (Array.isArray(req.body.vinculos_estoque)) {
+      const listaLimpa = req.body.vinculos_estoque.map(v => ({
+        estoque_id: v.estoque_id ? Number(v.estoque_id) : null,
+        fornecedor_id: v.fornecedor_id !== '' && v.fornecedor_id !== null && v.fornecedor_id !== undefined
+          ? Number(v.fornecedor_id)
+          : null
+      }));
 
-    if (temCampoFornecedor) {
-      const [saldos] = await conn.query(
-        'SELECT id, fornecedor_id FROM estoque_saldos WHERE insumo_id = ? FOR UPDATE',
+      // Impede duplicar o mesmo fornecedor no mesmo insumo
+      const fornsVistos = new Set();
+      for (const v of listaLimpa) {
+        if (v.fornecedor_id !== null) {
+          if (!Number.isInteger(v.fornecedor_id) || v.fornecedor_id <= 0) {
+            await conn.rollback();
+            return res.status(400).json({ error: 'Fornecedor inválido na lista de vínculos.' });
+          }
+          if (fornsVistos.has(v.fornecedor_id)) {
+            await conn.rollback();
+            return res.status(400).json({ error: 'Não é possível vincular o mesmo fornecedor mais de uma vez neste insumo.' });
+          }
+          fornsVistos.add(v.fornecedor_id);
+        }
+      }
+
+      const [saldosAtuais] = await conn.query(
+        `SELECT es.id, es.fornecedor_id, f.nome AS fornecedor_nome
+         FROM estoque_saldos es
+         LEFT JOIN fornecedores f ON f.id = es.fornecedor_id
+         WHERE es.insumo_id = ? FOR UPDATE`,
         [id]
       );
 
-      if (saldos.length === 0) {
-        if (fornecedorId !== null) {
+      const mapAtuais = new Map(saldosAtuais.map(s => [Number(s.id), s]));
+      const idsMantidos = new Set(
+        listaLimpa
+          .filter(v => v.estoque_id && mapAtuais.has(v.estoque_id))
+          .map(v => v.estoque_id)
+      );
+
+      // 1. Remove vínculos excluídos (bloqueia apenas se já houver movimentações registradas)
+      for (const atual of saldosAtuais) {
+        if (!idsMantidos.has(Number(atual.id))) {
+          const [[mov]] = await conn.query(
+            'SELECT COUNT(*) AS total FROM movimentacoes_estoque WHERE estoque_saldo_id = ?',
+            [atual.id]
+          );
+          if (Number(mov?.total || 0) > 0) {
+            await conn.rollback();
+            return res.status(400).json({
+              error: `Não é possível remover "${atual.fornecedor_nome || 'Sem fornecedor'}" pois já há movimentações de estoque registradas. Troque o fornecedor em vez de remover.`
+            });
+          }
+          await conn.query('DELETE FROM estoque_saldos WHERE id = ?', [atual.id]);
+        }
+      }
+
+      // 2. Limpa temporariamente os fornecedores que vão mudar (evita conflito de chave única ao trocar entre linhas)
+      const paraAtualizar = listaLimpa.filter(v => {
+        if (!v.estoque_id || !mapAtuais.has(v.estoque_id)) return false;
+        const atual = mapAtuais.get(v.estoque_id);
+        const atualForn = atual.fornecedor_id !== null ? Number(atual.fornecedor_id) : null;
+        return atualForn !== v.fornecedor_id;
+      });
+
+      for (const v of paraAtualizar) {
+        await conn.query(
+          'UPDATE estoque_saldos SET fornecedor_id = NULL, atualizado_por = ? WHERE id = ?',
+          [req.user.id, v.estoque_id]
+        );
+      }
+
+      // 3. Aplica os novos fornecedores mantendo saldo e histórico intactos
+      for (const v of paraAtualizar) {
+        await conn.query(
+          'UPDATE estoque_saldos SET fornecedor_id = ?, atualizado_por = ? WHERE id = ?',
+          [v.fornecedor_id, req.user.id, v.estoque_id]
+        );
+      }
+
+      // 4. Insere novos fornecedores adicionados no modal
+      for (const v of listaLimpa) {
+        if (!v.estoque_id && v.fornecedor_id !== null) {
           await conn.query(
             `INSERT INTO estoque_saldos
               (insumo_id, fornecedor_id, saldo_atual, estoque_minimo, atualizado_por)
              VALUES (?, ?, 0, 1, ?)`,
-            [Number(id), fornecedorId, req.user.id]
-          );
-          message = 'Insumo atualizado e vinculado ao Estoque.';
-        }
-      } else if (saldos.length === 1) {
-        const atualForn = saldos[0].fornecedor_id !== null ? Number(saldos[0].fornecedor_id) : null;
-        if (atualForn !== fornecedorId) {
-          await conn.query(
-            'UPDATE estoque_saldos SET fornecedor_id = ?, atualizado_por = ? WHERE id = ?',
-            [fornecedorId, req.user.id, saldos[0].id]
+            [Number(id), v.fornecedor_id, req.user.id]
           );
         }
-      } else {
-        message = 'Insumo atualizado. Como há mais de um registro no Estoque, os fornecedores não foram alterados.';
       }
     }
 
     await conn.commit();
-    res.json({ message });
+    res.json({ message: 'Insumo atualizado com sucesso!' });
   } catch (err) {
     await conn.rollback();
     if (err.code === 'ER_DUP_ENTRY') {
-      return res.status(409).json({ error: 'Já existe um insumo igual cadastrado.' });
+      return res.status(409).json({ error: 'Já existe um insumo ou vínculo igual cadastrado.' });
     }
     console.error('Erro editar insumo:', err);
     res.status(500).json({ error: 'Erro ao atualizar insumo.' });
